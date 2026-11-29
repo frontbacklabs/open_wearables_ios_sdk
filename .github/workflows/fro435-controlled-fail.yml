@@ -1,0 +1,10 @@
+name: fro435-controlled-verification
+on:
+  pull_request:
+jobs:
+  fail:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          echo "Intentional persistent failure for FRO-435 rollout verification; do not merge."
+          exit 1
