@@ -1,7 +1,7 @@
 name: paperclip-merge-hook
 on:
   pull_request_target:
-    types: [opened, synchronize, reopened, ready_for_review, closed] # FRO-435 controlled verification conflict
+    types: [opened, synchronize, reopened, ready_for_review, closed]
   pull_request_review:
     types: [submitted]
   status:
