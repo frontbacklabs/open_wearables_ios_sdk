@@ -1,7 +1,7 @@
 name: paperclip-merge-hook
 on:
   pull_request_target:
-    types: [closed]
+    types: [closed, fro435_controlled_verification_conflict]
 permissions: {}
 jobs:
   notify:
