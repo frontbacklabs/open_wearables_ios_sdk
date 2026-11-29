@@ -1,0 +1,9 @@
+name: fro435-dedup-test
+on:
+  pull_request:
+jobs:
+  fail-intentionally:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Intentional failure for FRO-435 dedup verification
+        run: exit 1
