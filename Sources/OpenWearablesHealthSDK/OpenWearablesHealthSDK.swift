@@ -19,8 +19,10 @@ import Network
 /// Distinguishes a genuine authentication failure from a transient network error
 /// during token refresh so callers can decide whether to sign the user out.
 internal enum TokenRefreshResult {
-    /// Token was refreshed successfully.
-    case success
+    /// Token was refreshed successfully. The token travels with the result so a
+    /// best-effort request that outlives local sign-out can use it without reading
+    /// credentials back from the Keychain.
+    case success(accessToken: String)
     /// Refresh token is invalid — the server explicitly rejected it (HTTP 401/403).
     case authFailure
     /// Could not reach the server (timeout, DNS, connectivity, 5xx, etc.).
@@ -51,6 +53,15 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
     
     /// Current log level. Default is `.debug` (logs only in debug builds).
     public var logLevel: OWLogLevel = .debug
+    
+    /// Whether sync diagnostics are uploaded to `{host}/api/v1/sdk/users/{id}/logs`.
+    /// Default is off in this fork. The value is persisted in the SDK configuration
+    /// suite so a background task in a fresh process sees the same setting before
+    /// `configure` runs. Local `logMessage` / `onLog` diagnostics are unaffected.
+    public var remoteSyncLoggingEnabled: Bool {
+        get { OpenWearablesHealthSdkKeychain.getRemoteSyncLoggingEnabled() }
+        set { OpenWearablesHealthSdkKeychain.saveRemoteSyncLoggingEnabled(newValue) }
+    }
     
     /// Called when an authentication error occurs (e.g., 401 Unauthorized).
     /// Parameters: (statusCode: Int, message: String)
@@ -234,6 +245,7 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
     
     // Outbox retry state
     internal var isRetryingOutbox = false
+    internal var retryOutboxAfterSync = false
     internal let outboxRetryLock = NSLock()
     
     // Network monitoring
@@ -389,12 +401,17 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
     ///     `configure` call when the auth/mint server is not the sync host —
     ///     the value is persisted so a background `BGTask` in a fresh process
     ///     can refresh before `configure` runs again.
-    public func configure(host: String, tokenRefreshURL: String? = nil) {
+    ///   - remoteSyncLoggingEnabled: Optional override for remote `/logs` upload.
+    ///     When omitted, the persisted setting is unchanged; it defaults to off.
+    public func configure(host: String, tokenRefreshURL: String? = nil, remoteSyncLoggingEnabled: Bool? = nil) {
         OpenWearablesHealthSdkKeychain.clearKeychainIfReinstalled()
         
         self.host = host
         OpenWearablesHealthSdkKeychain.saveHost(host)
         OpenWearablesHealthSdkKeychain.saveCustomRefreshUrl(tokenRefreshURL)
+        if let remoteSyncLoggingEnabled = remoteSyncLoggingEnabled {
+            self.remoteSyncLoggingEnabled = remoteSyncLoggingEnabled
+        }
         
         if let storedTypes = OpenWearablesHealthSdkKeychain.getTrackedTypes() {
             self.trackedTypes = mapTypesFromStrings(storedTypes)
@@ -443,10 +460,10 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
         logMessage("Signed in: userId=\(userId), mode=\(authMode)")
     }
     
-    /// How long the sign-out disconnect may stay in flight. Shorter than the session
-    /// default, because the user has just signed out and the app may be dismissed
-    /// moments later - a request that has not landed by then never will.
-    private static let disconnectTimeout: TimeInterval = 10
+    /// Total budget for preparing and sending the sign-out disconnect. Shorter than
+    /// the session default, because the user has just signed out and the app may be
+    /// dismissed moments later - a request that has not landed by then never will.
+    internal static var disconnectTimeout: TimeInterval = 10
     
     /// Tells the backend the user deliberately disconnected, so the connection is not
     /// left looking healthy with a `last_synced_at` that never moves again.
@@ -465,27 +482,63 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
             return
         }
         
-        var request = buildRequest(
-            url: endpoint,
-            method: "DELETE",
-            credential: credential,
-            requestId: UUID().uuidString
-        )
-        request.timeoutInterval = Self.disconnectTimeout
-        
-        foregroundSession.dataTask(with: request) { [weak self] _, response, error in
+        let preparationStartedAt = Date()
+        let completionLock = NSLock()
+        var preparationCompleted = false
+        let completePreparation: (String?, Bool) -> Void = { [weak self] preparedCredential, timedOut in
             guard let self = self else { return }
-            if let error = error {
-                self.logDiagnostic("Disconnect failed: \(error.localizedDescription)")
+            completionLock.lock()
+            if preparationCompleted {
+                completionLock.unlock()
                 return
             }
-            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-            if (200...299).contains(status) {
-                self.logMessage("Disconnect reported to backend")
-            } else {
-                self.logDiagnostic("Disconnect rejected: HTTP \(status)")
+            preparationCompleted = true
+            completionLock.unlock()
+
+            if timedOut {
+                self.logDiagnostic("Disconnect not sent - credential refresh timed out")
+                return
             }
-        }.resume()
+            guard let preparedCredential = preparedCredential else { return }
+
+            let remainingTimeout = Self.disconnectTimeout - Date().timeIntervalSince(preparationStartedAt)
+            guard remainingTimeout > 0 else {
+                self.logDiagnostic("Disconnect not sent - credential refresh timed out")
+                return
+            }
+            
+            var request = self.buildRequest(
+                url: endpoint,
+                method: "DELETE",
+                credential: preparedCredential,
+                requestId: UUID().uuidString
+            )
+            request.timeoutInterval = remainingTimeout
+            
+            self.foregroundSession.dataTask(with: request) { [weak self] _, response, error in
+                guard let self = self else { return }
+                if let error = error {
+                    self.logDiagnostic("Disconnect failed: \(error.localizedDescription)")
+                    return
+                }
+                let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+                if (200...299).contains(status) {
+                    self.logMessage("Disconnect reported to backend")
+                } else {
+                    self.logDiagnostic("Disconnect rejected: HTTP \(status)")
+                }
+            }.resume()
+        }
+
+        DispatchQueue.global().asyncAfter(deadline: .now() + Self.disconnectTimeout) {
+            completePreparation(nil, true)
+        }
+        prepareCredentialForAuthenticatedRequest(
+            credential: credential,
+            allowCredentialAfterSessionChange: true
+        ) { preparedCredential in
+            completePreparation(preparedCredential, false)
+        }
     }
     
     /// Sign out - reports the disconnect, cancels sync, clears all state.
@@ -1725,15 +1778,48 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
         return generation <= cancelledGeneration || generation != syncGeneration
     }
     
+    /// Atomically records an outbox retry when a sync owns the slot. Holding the sync
+    /// lock while setting the flag closes the race where the sync finishes after the
+    /// caller's check but before the flag is set, which would otherwise drop the retry.
+    /// When a running pass defers, its retry slot must be released in the same critical
+    /// section: `finishSync` may consume the flag immediately, and seeing the old pass
+    /// still marked active would make that handoff a no-op.
+    internal func deferOutboxRetryIfSyncInProgress(finishingPass: Bool = false) -> Bool {
+        syncLock.lock()
+        guard isSyncing else {
+            syncLock.unlock()
+            return false
+        }
+        outboxRetryLock.lock()
+        retryOutboxAfterSync = true
+        if finishingPass {
+            isRetryingOutbox = false
+        }
+        outboxRetryLock.unlock()
+        syncLock.unlock()
+        return true
+    }
+
     /// Releases the sync slot. A run that has already lost the slot to a newer one
     /// must not clear it, otherwise it would let a third run start on top of a live one.
     internal func finishSync(generation: Int) {
         syncLock.lock()
-        defer { syncLock.unlock() }
-        guard generation == syncGeneration else { return }
+        guard generation == syncGeneration else {
+            syncLock.unlock()
+            return
+        }
         isSyncing = false
         isInitialSyncInProgress = false
         cancelRequestedAt = nil
+        syncLock.unlock()
+
+        outboxRetryLock.lock()
+        let shouldRetryOutbox = retryOutboxAfterSync
+        retryOutboxAfterSync = false
+        outboxRetryLock.unlock()
+        if shouldRetryOutbox {
+            retryOutboxIfPossible()
+        }
     }
     
     /// Returns the remaining background execution time when the app is in the
@@ -1926,6 +2012,9 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
             completion(.authFailure)
             return
         }
+        let startingEpoch = currentSessionEpoch()
+        let startingUserId = userId
+        let startingAccessToken = accessToken
         
         isRefreshingToken = true
         tokenRefreshCallbacks.append(completion)
@@ -1974,9 +2063,19 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
             }
             
             let newRefreshToken = json["refresh_token"] as? String
-            OpenWearablesHealthSdkKeychain.updateTokens(accessToken: newAccessToken, refreshToken: newRefreshToken)
+            if self.currentSessionEpoch() == startingEpoch,
+               self.userId == startingUserId,
+               self.accessToken == startingAccessToken,
+               self.refreshToken == refreshToken {
+                OpenWearablesHealthSdkKeychain.updateTokens(accessToken: newAccessToken, refreshToken: newRefreshToken)
+            } else {
+                // signOut() can start while a proactive disconnect refresh is in flight.
+                // The token is still returned for that final disconnect request, but it
+                // must not resurrect credentials in the Keychain after local sign-out.
+                self.logMessage("Token refresh completed after session change - not persisting tokens")
+            }
             self.logMessage("Token refresh: HTTP \(statusCode)")
-            self.finishTokenRefresh(result: .success)
+            self.finishTokenRefresh(result: .success(accessToken: newAccessToken))
         }
         
         task.resume()

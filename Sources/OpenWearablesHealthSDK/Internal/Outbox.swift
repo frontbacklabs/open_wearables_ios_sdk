@@ -60,66 +60,83 @@ extension OpenWearablesHealthSDK {
         }
         
         let requestId = UUID().uuidString
-        var req = buildRequest(url: endpoint, credential: credential, requestId: requestId, syncContext: syncContext)
-        req.httpBody = payloadData
-        
-        self.logPayloadSummary(payloadData, label: "Sending")
-        
-        let task = foregroundSession.dataTask(with: req) { [weak self] data, response, error in
-            guard let self = self else { return }
-            
-            let completedTask = self.untrackSyncUpload(requestId: requestId)
-            let statusCode = (response as? HTTPURLResponse)?.statusCode
-            self.logUploadOutcome(
-                stage: "sync", requestId: requestId, declaredBytes: payloadData.count,
-                task: completedTask, statusCode: statusCode, error: error
-            )
-            
+        prepareCredentialForAuthenticatedRequest(credential: credential) { [weak self] preparedCredential in
+            guard let self = self else {
+                completion(false)
+                return
+            }
+            guard let preparedCredential = preparedCredential else {
+                completion(false)
+                return
+            }
             if self.isSyncCancelled(generation: generation) {
                 completion(false)
                 return
             }
             
-            if error != nil {
-                self.markNetworkError()
-                completion(false)
-                return
-            }
+            var req = self.buildRequest(
+                url: endpoint, credential: preparedCredential, requestId: requestId, syncContext: syncContext
+            )
+            req.httpBody = payloadData
             
-            guard let statusCode = statusCode else {
-                self.logMessage("No HTTP response")
-                self.markNetworkError()
-                completion(false)
-                return
-            }
+            self.logPayloadSummary(payloadData, label: "Sending")
             
-            if OpenWearablesHealthSDK.syncShouldAdvance(afterHTTPStatus: statusCode) {
-                completion(true)
-                return
-            }
-            
-            if statusCode == 401 {
-                self.handle401ForUpload(
-                    payloadData: payloadData,
-                    endpoint: endpoint,
-                    requestId: requestId,
-                    generation: generation,
-                    syncContext: syncContext,
-                    completion: completion
+            let task = self.foregroundSession.dataTask(with: req) { [weak self] data, response, error in
+                guard let self = self else { return }
+                
+                let completedTask = self.untrackSyncUpload(requestId: requestId)
+                let statusCode = (response as? HTTPURLResponse)?.statusCode
+                self.logUploadOutcome(
+                    stage: "sync", requestId: requestId, declaredBytes: payloadData.count,
+                    task: completedTask, statusCode: statusCode, error: error
                 )
-                return
+                
+                if self.isSyncCancelled(generation: generation) {
+                    completion(false)
+                    return
+                }
+                
+                if error != nil {
+                    self.markNetworkError()
+                    completion(false)
+                    return
+                }
+                
+                guard let statusCode = statusCode else {
+                    self.logMessage("No HTTP response")
+                    self.markNetworkError()
+                    completion(false)
+                    return
+                }
+                
+                if OpenWearablesHealthSDK.syncShouldAdvance(afterHTTPStatus: statusCode) {
+                    completion(true)
+                    return
+                }
+                
+                if statusCode == 401 {
+                    self.handle401ForUpload(
+                        payloadData: payloadData,
+                        endpoint: endpoint,
+                        requestId: requestId,
+                        generation: generation,
+                        syncContext: syncContext,
+                        completion: completion
+                    )
+                    return
+                }
+                
+                if let data = data, let errorBody = String(data: data, encoding: .utf8), !errorBody.isEmpty {
+                    let truncated = errorBody.count > 200 ? String(errorBody.prefix(200)) + "..." : errorBody
+                    self.logDiagnostic("HTTP \(statusCode) - \(truncated)")
+                }
+                
+                completion(false)
             }
             
-            if let data = data, let errorBody = String(data: data, encoding: .utf8), !errorBody.isEmpty {
-                let truncated = errorBody.count > 200 ? String(errorBody.prefix(200)) + "..." : errorBody
-                self.logDiagnostic("HTTP \(statusCode) - \(truncated)")
-            }
-            
-            completion(false)
+            self.trackSyncUpload(task, requestId: requestId)
+            task.resume()
         }
-        
-        trackSyncUpload(task, requestId: requestId)
-        task.resume()
     }
     
     /// Handles 401 response for combined uploads. The retry reuses `requestId` so both
@@ -150,12 +167,7 @@ extension OpenWearablesHealthSDK {
             }
             
             switch result {
-            case .success:
-                guard let newCredential = self.authCredential else {
-                    self.logMessage("Token refreshed but no credential available")
-                    completion(false)
-                    return
-                }
+            case .success(let newCredential):
                 self.logMessage("Token refreshed, retrying...")
                 
                 let retryKey = "\(requestId)#retry"
@@ -278,6 +290,76 @@ extension OpenWearablesHealthSDK {
     /// Items older than this are dropped - the data is re-fetched from HealthKit by
     /// the regular sync anyway, so there is no point in re-sending week-old batches.
     private static let outboxMaxItemAge: TimeInterval = 7 * 24 * 3600
+
+    private func isOutboxItemFile(_ url: URL) -> Bool {
+        url.pathExtension == "json" &&
+            (url.lastPathComponent.hasPrefix("item_") || url.lastPathComponent.hasPrefix("combined_item_"))
+    }
+
+    private struct OutboxRetryCandidate {
+        let itemURL: URL
+        let item: OutboxItem
+        let payloadURL: URL
+    }
+
+    /// Validates one leftover and removes metadata/payloads that can never or should
+    /// never be replayed. Cleanup deliberately does not depend on authentication.
+    private func outboxRetryCandidate(for itemURL: URL) -> OutboxRetryCandidate? {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: itemURL.path),
+              let modifiedAt = attrs[.modificationDate] as? Date else { return nil }
+        let age = Date().timeIntervalSince(modifiedAt)
+        if age < Self.outboxMinRetryAge { return nil }
+
+        guard let data = try? Data(contentsOf: itemURL),
+              let item = try? JSONDecoder().decode(OutboxItem.self, from: data) else {
+            try? FileManager.default.removeItem(at: itemURL)
+            return nil
+        }
+
+        let payloadURL = URL(fileURLWithPath: item.payloadPath)
+        guard FileManager.default.fileExists(atPath: payloadURL.path) else {
+            try? FileManager.default.removeItem(at: itemURL)
+            return nil
+        }
+
+        if age > Self.outboxMaxItemAge {
+            logMessage("Outbox: dropping stale item (\(Int(age / 3600))h old)")
+            try? FileManager.default.removeItem(at: payloadURL)
+            if let anchorPath = item.anchorPath {
+                try? FileManager.default.removeItem(atPath: anchorPath)
+            }
+            try? FileManager.default.removeItem(at: itemURL)
+            return nil
+        }
+
+        return OutboxRetryCandidate(itemURL: itemURL, item: item, payloadURL: payloadURL)
+    }
+
+    /// Cheap preflight before any network work. In particular, a fresh install must
+    /// not refresh an expiring token just because a background task asked whether the
+    /// legacy outbox exists. Every item is inspected even after a replayable one is
+    /// found: validation is also the last chance to clean corrupt, orphaned, or stale
+    /// files when the credential refresh below is rejected.
+    private func hasRetryAgeOutboxItems() -> Bool {
+        let dir = outboxDir()
+        guard let files = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else {
+            return false
+        }
+        let itemFiles = files
+            .filter { isOutboxItemFile($0) }
+            .sorted { $0.lastPathComponent < $1.lastPathComponent }
+        var hasCandidates = false
+        for itemURL in itemFiles where outboxRetryCandidate(for: itemURL) != nil {
+            hasCandidates = true
+        }
+        return hasCandidates
+    }
+
+    private func finishOutboxRetryPass() {
+        outboxRetryLock.lock()
+        isRetryingOutbox = false
+        outboxRetryLock.unlock()
+    }
     
     /// Retries pending outbox items through the *background* URLSession.
     ///
@@ -291,11 +373,11 @@ extension OpenWearablesHealthSDK {
     internal func retryOutboxIfPossible() {
         guard let endpoint = self.syncEndpoint, let credential = self.authCredential else { return }
         
-        if isSyncInProgress {
-            logMessage("Outbox retry skipped - sync in progress")
+        if deferOutboxRetryIfSyncInProgress() {
+            logMessage("Outbox retry deferred - sync in progress")
             return
         }
-        
+
         outboxRetryLock.lock()
         if isRetryingOutbox {
             outboxRetryLock.unlock()
@@ -303,14 +385,37 @@ extension OpenWearablesHealthSDK {
         }
         isRetryingOutbox = true
         outboxRetryLock.unlock()
+
+        guard hasRetryAgeOutboxItems() else {
+            finishOutboxRetryPass()
+            return
+        }
+        
+        prepareCredentialForAuthenticatedRequest(credential: credential) { [weak self] preparedCredential in
+            guard let self = self, let preparedCredential = preparedCredential else {
+                self?.finishOutboxRetryPass()
+                return
+            }
+            self.retryOutboxPass(endpoint: endpoint, credential: preparedCredential)
+        }
+    }
+    
+    private func retryOutboxPass(endpoint: URL, credential: String) {
+        // The refresh before this pass is asynchronous. If the session ended or was
+        // replaced while it ran, there is nothing safe to replay under this endpoint.
+        guard self.syncEndpoint == endpoint, self.authCredential != nil else {
+            finishOutboxRetryPass()
+            return
+        }
+        
+        if deferOutboxRetryIfSyncInProgress(finishingPass: true) {
+            logMessage("Outbox retry deferred - sync in progress")
+            return
+        }
         
         session.getAllTasks { [weak self] tasks in
             guard let self = self else { return }
-            defer {
-                self.outboxRetryLock.lock()
-                self.isRetryingOutbox = false
-                self.outboxRetryLock.unlock()
-            }
+            defer { self.finishOutboxRetryPass() }
             
             // Payloads already queued in the background session (possibly from a
             // previous app run) must not be enqueued a second time.
@@ -323,42 +428,14 @@ extension OpenWearablesHealthSDK {
             let dir = self.outboxDir()
             guard let files = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else { return }
             
-            let itemFiles = files.filter {
-                $0.pathExtension == "json" &&
-                ($0.lastPathComponent.hasPrefix("item_") || $0.lastPathComponent.hasPrefix("combined_item_"))
-            }
+            let itemFiles = files
+                .filter { self.isOutboxItemFile($0) }
+                .sorted { $0.lastPathComponent < $1.lastPathComponent }
             
             var enqueued = 0
             for itemURL in itemFiles {
-                guard let attrs = try? FileManager.default.attributesOfItem(atPath: itemURL.path),
-                      let mdate = attrs[.modificationDate] as? Date else { continue }
-                let age = Date().timeIntervalSince(mdate)
-                if age < Self.outboxMinRetryAge { continue }
-                
-                guard let data = try? Data(contentsOf: itemURL),
-                      let item = try? JSONDecoder().decode(OutboxItem.self, from: data) else {
-                    try? FileManager.default.removeItem(at: itemURL)
-                    continue
-                }
-                
-                let payloadURL = URL(fileURLWithPath: item.payloadPath)
-                guard FileManager.default.fileExists(atPath: payloadURL.path) else {
-                    // Orphaned metadata without a payload - clean up
-                    try? FileManager.default.removeItem(at: itemURL)
-                    continue
-                }
-                
-                if age > Self.outboxMaxItemAge {
-                    self.logMessage("Outbox: dropping stale item (\(Int(age / 3600))h old)")
-                    try? FileManager.default.removeItem(at: payloadURL)
-                    if let anchorPath = item.anchorPath {
-                        try? FileManager.default.removeItem(atPath: anchorPath)
-                    }
-                    try? FileManager.default.removeItem(at: itemURL)
-                    continue
-                }
-                
-                if inFlightPayloadPaths.contains(payloadURL.path) { continue }
+                guard let candidate = self.outboxRetryCandidate(for: itemURL) else { continue }
+                if inFlightPayloadPaths.contains(candidate.payloadURL.path) { continue }
                 
                 let itemId = itemURL.deletingPathExtension().lastPathComponent
                 let req = self.buildRequest(
@@ -368,8 +445,8 @@ extension OpenWearablesHealthSDK {
                     outboxItemId: itemId
                 )
                 
-                let task = self.session.uploadTask(with: req, fromFile: payloadURL)
-                task.taskDescription = [itemURL.path, payloadURL.path, item.anchorPath ?? "", "\(self.currentSessionEpoch())"].joined(separator: "|")
+                let task = self.session.uploadTask(with: req, fromFile: candidate.payloadURL)
+                task.taskDescription = [candidate.itemURL.path, candidate.payloadURL.path, candidate.item.anchorPath ?? "", "\(self.currentSessionEpoch())"].joined(separator: "|")
                 task.resume()
                 enqueued += 1
             }

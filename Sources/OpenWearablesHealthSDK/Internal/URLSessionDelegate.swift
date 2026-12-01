@@ -68,7 +68,7 @@ extension OpenWearablesHealthSDK {
                 self.attemptTokenRefresh { [weak self] result in
                     guard let self = self else { return }
                     switch result {
-                    case .success:
+                    case .success(_):
                         self.logMessage("Token refreshed after background 401 - retrying outbox...")
                         self.retryOutboxIfPossible()
                     case .authFailure:

@@ -25,9 +25,11 @@ extension XCTestCase {
         let previousSession: URLSession? = sdk.foregroundSession
         let previousHost = sdk.host
         let previousAuthErrorHandler = sdk.onAuthError
+        let previousLogHandler = sdk.onLog
         let previousCredentials = OpenWearablesHealthSdkKeychain.volatileStore
         let previousPersistedHost = OpenWearablesHealthSdkKeychain.getHost()
         let previousRefreshUrl = OpenWearablesHealthSdkKeychain.getCustomRefreshUrl()
+        let previousRemoteSyncLoggingEnabled = OpenWearablesHealthSdkKeychain.getRemoteSyncLoggingEnabled()
 
         let stateDirectory = FileManager.default.temporaryDirectory
             .appendingPathComponent("ow-sdk-tests-\(UUID().uuidString)", isDirectory: true)
@@ -39,12 +41,14 @@ extension XCTestCase {
         defer {
             StubURLProtocol.reset()
             sdk.onAuthError = previousAuthErrorHandler
+            sdk.onLog = previousLogHandler
             sdk.foregroundSession = previousSession
             sdk.stateDirectoryOverride = previousStateDirectory
             sdk.host = previousHost
             OpenWearablesHealthSdkKeychain.volatileStore = previousCredentials
             OpenWearablesHealthSdkKeychain.saveHost(previousPersistedHost)
             OpenWearablesHealthSdkKeychain.saveCustomRefreshUrl(previousRefreshUrl)
+            OpenWearablesHealthSdkKeychain.saveRemoteSyncLoggingEnabled(previousRemoteSyncLoggingEnabled)
             try? FileManager.default.removeItem(at: stateDirectory)
         }
 
@@ -61,6 +65,7 @@ extension XCTestCase {
         sdk.host = host
         OpenWearablesHealthSdkKeychain.saveHost(host)
         OpenWearablesHealthSdkKeychain.saveCustomRefreshUrl(nil)
+        OpenWearablesHealthSdkKeychain.saveRemoteSyncLoggingEnabled(false)
 
         body(sdk, stateDirectory)
     }

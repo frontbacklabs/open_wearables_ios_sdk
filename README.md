@@ -55,8 +55,10 @@ sdk.onAuthError = { statusCode, message in
     print("Auth error: \(statusCode) - \(message)")
 }
 
-// Configure
+// Configure. Remote `/logs` sync diagnostics are off by default in this fork;
+// pass `remoteSyncLoggingEnabled: true` here or set the property later to opt in.
 sdk.configure(host: "https://api.example.com")
+// sdk.remoteSyncLoggingEnabled = true
 
 // Sign in (token-based)
 sdk.signIn(
