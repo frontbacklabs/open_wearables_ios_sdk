@@ -250,6 +250,10 @@ final class OutboxRetryTests: XCTestCase {
         withIsolatedSDK(accessToken: expiredToken) { sdk, stateDirectory in
             _ = writeLeftover(in: stateDirectory, withPayload: true, age: 120)
             withStubbedOutboxSession(sdk) {
+                let previousLogLevel = sdk.logLevel
+                sdk.logLevel = .always
+                defer { sdk.logLevel = previousLogLevel }
+
                 var generation: Int?
                 var finishInjected = false
                 sdk.onLog = { message in
