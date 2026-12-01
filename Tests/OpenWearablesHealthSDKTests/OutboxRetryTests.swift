@@ -155,6 +155,25 @@ final class OutboxRetryTests: XCTestCase {
         }
     }
 
+    /// Cleanup of expired legacy files is local work and must not be blocked behind
+    /// token refresh or reauthentication.
+    func testStaleOutboxCleanupDoesNotRefreshExpiringToken() {
+        let expiredToken = TestJWT.expiring(at: Date().addingTimeInterval(-30))
+        withIsolatedSDK(accessToken: expiredToken) { sdk, stateDirectory in
+            let leftover = writeLeftover(in: stateDirectory, withPayload: true, age: 8 * 24 * 3600)
+            var reportedStatus: Int?
+            sdk.onAuthError = { status, _ in reportedStatus = status }
+            StubURLProtocol.install { _ in .status(401) }
+
+            sdk.retryOutboxIfPossible()
+
+            XCTAssertTrue(waitUntil { !leftover.itemExists })
+            XCTAssertFalse(leftover.payloadExists)
+            XCTAssertNil(reportedStatus)
+            XCTAssertTrue(StubURLProtocol.requests(matching: "/token/refresh").isEmpty)
+        }
+    }
+
     /// If the refresh loses the race with a regular sync, the pass is deferred and run
     /// when that sync releases the slot instead of being dropped by the async handoff.
     func testRefreshDelayedOutboxRetryRunsAfterSyncFinishes() {

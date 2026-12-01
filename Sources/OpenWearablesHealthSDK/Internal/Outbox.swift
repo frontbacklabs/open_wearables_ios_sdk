@@ -296,6 +296,45 @@ extension OpenWearablesHealthSDK {
             (url.lastPathComponent.hasPrefix("item_") || url.lastPathComponent.hasPrefix("combined_item_"))
     }
 
+    private struct OutboxRetryCandidate {
+        let itemURL: URL
+        let item: OutboxItem
+        let payloadURL: URL
+    }
+
+    /// Validates one leftover and removes metadata/payloads that can never or should
+    /// never be replayed. Cleanup deliberately does not depend on authentication.
+    private func outboxRetryCandidate(for itemURL: URL) -> OutboxRetryCandidate? {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: itemURL.path),
+              let modifiedAt = attrs[.modificationDate] as? Date else { return nil }
+        let age = Date().timeIntervalSince(modifiedAt)
+        if age < Self.outboxMinRetryAge { return nil }
+
+        guard let data = try? Data(contentsOf: itemURL),
+              let item = try? JSONDecoder().decode(OutboxItem.self, from: data) else {
+            try? FileManager.default.removeItem(at: itemURL)
+            return nil
+        }
+
+        let payloadURL = URL(fileURLWithPath: item.payloadPath)
+        guard FileManager.default.fileExists(atPath: payloadURL.path) else {
+            try? FileManager.default.removeItem(at: itemURL)
+            return nil
+        }
+
+        if age > Self.outboxMaxItemAge {
+            logMessage("Outbox: dropping stale item (\(Int(age / 3600))h old)")
+            try? FileManager.default.removeItem(at: payloadURL)
+            if let anchorPath = item.anchorPath {
+                try? FileManager.default.removeItem(atPath: anchorPath)
+            }
+            try? FileManager.default.removeItem(at: itemURL)
+            return nil
+        }
+
+        return OutboxRetryCandidate(itemURL: itemURL, item: item, payloadURL: payloadURL)
+    }
+
     /// Cheap preflight before any network work. In particular, a fresh install must
     /// not refresh an expiring token just because a background task asked whether the
     /// legacy outbox exists.
@@ -305,16 +344,19 @@ extension OpenWearablesHealthSDK {
             return false
         }
         return files.contains { url in
-            guard isOutboxItemFile(url),
-                  let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
-                  let modifiedAt = attrs[.modificationDate] as? Date else { return false }
-            return Date().timeIntervalSince(modifiedAt) >= Self.outboxMinRetryAge
+            isOutboxItemFile(url) && outboxRetryCandidate(for: url) != nil
         }
     }
 
     private func scheduleOutboxRetryAfterSync() {
         outboxRetryLock.lock()
         retryOutboxAfterSync = true
+        outboxRetryLock.unlock()
+    }
+
+    private func finishOutboxRetryPass() {
+        outboxRetryLock.lock()
+        isRetryingOutbox = false
         outboxRetryLock.unlock()
     }
     
@@ -336,25 +378,6 @@ extension OpenWearablesHealthSDK {
             return
         }
 
-        guard hasRetryAgeOutboxItems() else { return }
-        
-        prepareCredentialForAuthenticatedRequest(credential: credential) { [weak self] preparedCredential in
-            guard let self = self, let preparedCredential = preparedCredential else { return }
-            self.retryOutboxPass(endpoint: endpoint, credential: preparedCredential)
-        }
-    }
-    
-    private func retryOutboxPass(endpoint: URL, credential: String) {
-        // The refresh before this pass is asynchronous. If the session ended or was
-        // replaced while it ran, there is nothing safe to replay under this endpoint.
-        guard self.syncEndpoint == endpoint, self.authCredential != nil else { return }
-        
-        if isSyncInProgress {
-            logMessage("Outbox retry deferred - sync in progress")
-            scheduleOutboxRetryAfterSync()
-            return
-        }
-        
         outboxRetryLock.lock()
         if isRetryingOutbox {
             outboxRetryLock.unlock()
@@ -362,14 +385,39 @@ extension OpenWearablesHealthSDK {
         }
         isRetryingOutbox = true
         outboxRetryLock.unlock()
+
+        guard hasRetryAgeOutboxItems() else {
+            finishOutboxRetryPass()
+            return
+        }
+        
+        prepareCredentialForAuthenticatedRequest(credential: credential) { [weak self] preparedCredential in
+            guard let self = self, let preparedCredential = preparedCredential else {
+                self?.finishOutboxRetryPass()
+                return
+            }
+            self.retryOutboxPass(endpoint: endpoint, credential: preparedCredential)
+        }
+    }
+    
+    private func retryOutboxPass(endpoint: URL, credential: String) {
+        // The refresh before this pass is asynchronous. If the session ended or was
+        // replaced while it ran, there is nothing safe to replay under this endpoint.
+        guard self.syncEndpoint == endpoint, self.authCredential != nil else {
+            finishOutboxRetryPass()
+            return
+        }
+        
+        if isSyncInProgress {
+            logMessage("Outbox retry deferred - sync in progress")
+            scheduleOutboxRetryAfterSync()
+            finishOutboxRetryPass()
+            return
+        }
         
         session.getAllTasks { [weak self] tasks in
             guard let self = self else { return }
-            defer {
-                self.outboxRetryLock.lock()
-                self.isRetryingOutbox = false
-                self.outboxRetryLock.unlock()
-            }
+            defer { self.finishOutboxRetryPass() }
             
             // Payloads already queued in the background session (possibly from a
             // previous app run) must not be enqueued a second time.
@@ -386,35 +434,8 @@ extension OpenWearablesHealthSDK {
             
             var enqueued = 0
             for itemURL in itemFiles {
-                guard let attrs = try? FileManager.default.attributesOfItem(atPath: itemURL.path),
-                      let mdate = attrs[.modificationDate] as? Date else { continue }
-                let age = Date().timeIntervalSince(mdate)
-                if age < Self.outboxMinRetryAge { continue }
-                
-                guard let data = try? Data(contentsOf: itemURL),
-                      let item = try? JSONDecoder().decode(OutboxItem.self, from: data) else {
-                    try? FileManager.default.removeItem(at: itemURL)
-                    continue
-                }
-                
-                let payloadURL = URL(fileURLWithPath: item.payloadPath)
-                guard FileManager.default.fileExists(atPath: payloadURL.path) else {
-                    // Orphaned metadata without a payload - clean up
-                    try? FileManager.default.removeItem(at: itemURL)
-                    continue
-                }
-                
-                if age > Self.outboxMaxItemAge {
-                    self.logMessage("Outbox: dropping stale item (\(Int(age / 3600))h old)")
-                    try? FileManager.default.removeItem(at: payloadURL)
-                    if let anchorPath = item.anchorPath {
-                        try? FileManager.default.removeItem(atPath: anchorPath)
-                    }
-                    try? FileManager.default.removeItem(at: itemURL)
-                    continue
-                }
-                
-                if inFlightPayloadPaths.contains(payloadURL.path) { continue }
+                guard let candidate = self.outboxRetryCandidate(for: itemURL) else { continue }
+                if inFlightPayloadPaths.contains(candidate.payloadURL.path) { continue }
                 
                 let itemId = itemURL.deletingPathExtension().lastPathComponent
                 let req = self.buildRequest(
@@ -424,8 +445,8 @@ extension OpenWearablesHealthSDK {
                     outboxItemId: itemId
                 )
                 
-                let task = self.session.uploadTask(with: req, fromFile: payloadURL)
-                task.taskDescription = [itemURL.path, payloadURL.path, item.anchorPath ?? "", "\(self.currentSessionEpoch())"].joined(separator: "|")
+                let task = self.session.uploadTask(with: req, fromFile: candidate.payloadURL)
+                task.taskDescription = [candidate.itemURL.path, candidate.payloadURL.path, candidate.item.anchorPath ?? "", "\(self.currentSessionEpoch())"].joined(separator: "|")
                 task.resume()
                 enqueued += 1
             }
