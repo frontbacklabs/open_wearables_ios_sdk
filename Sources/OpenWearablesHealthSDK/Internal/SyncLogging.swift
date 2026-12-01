@@ -160,7 +160,9 @@ extension OpenWearablesHealthSDK {
         }
 
         prepareCredentialForAuthenticatedRequest(credential: credential) { [weak self] preparedCredential in
-            guard let self = self, let preparedCredential = preparedCredential else {
+            guard let self = self,
+                  self.remoteSyncLoggingEnabled,
+                  let preparedCredential = preparedCredential else {
                 completion()
                 return
             }

@@ -24,6 +24,29 @@ final class RemoteSyncLoggingTests: XCTestCase {
         }
     }
 
+    func testDisablingRemoteLoggingDuringRefreshSuppressesPendingUpload() {
+        let expiredToken = TestJWT.expiring(at: Date().addingTimeInterval(-30))
+        withIsolatedSDK(accessToken: expiredToken) { sdk, _ in
+            sdk.remoteSyncLoggingEnabled = true
+            StubURLProtocol.install { request in
+                if request.url?.path.hasSuffix("/token/refresh") == true {
+                    sdk.remoteSyncLoggingEnabled = false
+                    return .status(200, #"{"access_token":"access-2","refresh_token":"refresh-2"}"#)
+                }
+                return .status(202)
+            }
+
+            var completed = false
+            sdk.sendSyncStartLog(types: [], typeCounts: [:], startDate: nil, endDate: Date()) {
+                completed = true
+            }
+
+            XCTAssertTrue(waitUntil { completed })
+            XCTAssertEqual(StubURLProtocol.requests(matching: "/token/refresh").count, 1)
+            XCTAssertTrue(StubURLProtocol.requests(matching: "/logs").isEmpty)
+        }
+    }
+
     func testRemoteSyncLoggingCanBeEnabledAndIsPersisted() {
         withIsolatedSDK { sdk, _ in
             sdk.remoteSyncLoggingEnabled = true
