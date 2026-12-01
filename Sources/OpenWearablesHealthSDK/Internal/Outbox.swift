@@ -337,21 +337,22 @@ extension OpenWearablesHealthSDK {
 
     /// Cheap preflight before any network work. In particular, a fresh install must
     /// not refresh an expiring token just because a background task asked whether the
-    /// legacy outbox exists.
+    /// legacy outbox exists. Every item is inspected even after a replayable one is
+    /// found: validation is also the last chance to clean corrupt, orphaned, or stale
+    /// files when the credential refresh below is rejected.
     private func hasRetryAgeOutboxItems() -> Bool {
         let dir = outboxDir()
         guard let files = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else {
             return false
         }
-        return files.contains { url in
-            isOutboxItemFile(url) && outboxRetryCandidate(for: url) != nil
+        let itemFiles = files
+            .filter { isOutboxItemFile($0) }
+            .sorted { $0.lastPathComponent < $1.lastPathComponent }
+        var hasCandidates = false
+        for itemURL in itemFiles where outboxRetryCandidate(for: itemURL) != nil {
+            hasCandidates = true
         }
-    }
-
-    private func scheduleOutboxRetryAfterSync() {
-        outboxRetryLock.lock()
-        retryOutboxAfterSync = true
-        outboxRetryLock.unlock()
+        return hasCandidates
     }
 
     private func finishOutboxRetryPass() {
@@ -372,9 +373,8 @@ extension OpenWearablesHealthSDK {
     internal func retryOutboxIfPossible() {
         guard let endpoint = self.syncEndpoint, let credential = self.authCredential else { return }
         
-        if isSyncInProgress {
+        if deferOutboxRetryIfSyncInProgress() {
             logMessage("Outbox retry deferred - sync in progress")
-            scheduleOutboxRetryAfterSync()
             return
         }
 
@@ -408,9 +408,8 @@ extension OpenWearablesHealthSDK {
             return
         }
         
-        if isSyncInProgress {
+        if deferOutboxRetryIfSyncInProgress() {
             logMessage("Outbox retry deferred - sync in progress")
-            scheduleOutboxRetryAfterSync()
             finishOutboxRetryPass()
             return
         }
@@ -430,7 +429,9 @@ extension OpenWearablesHealthSDK {
             let dir = self.outboxDir()
             guard let files = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else { return }
             
-            let itemFiles = files.filter { self.isOutboxItemFile($0) }
+            let itemFiles = files
+                .filter { self.isOutboxItemFile($0) }
+                .sorted { $0.lastPathComponent < $1.lastPathComponent }
             
             var enqueued = 0
             for itemURL in itemFiles {

@@ -16,8 +16,12 @@ final class OutboxRetryTests: XCTestCase {
 
     /// Writes an outbox item the way a pre-0.14 SDK would have left it. `age` is applied
     /// to the item file, which is what the drain reads to decide an item's fate.
-    private func writeLeftover(in stateDirectory: URL, withPayload: Bool, age: TimeInterval) -> Leftover {
-        let id = UUID().uuidString
+    private func writeLeftover(
+        in stateDirectory: URL,
+        withPayload: Bool,
+        age: TimeInterval,
+        id: String = UUID().uuidString
+    ) -> Leftover {
         let directory = stateDirectory.appendingPathComponent("health_outbox", isDirectory: true)
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
 
@@ -174,6 +178,33 @@ final class OutboxRetryTests: XCTestCase {
         }
     }
 
+    /// Preflight is also the cleanup pass when authentication later rejects the refresh:
+    /// finding one replayable item must not stop stale and orphaned files behind it in
+    /// the directory listing from being removed.
+    func testPreflightCleansWholeOutboxBeforeRejectedRefresh() {
+        let expiredToken = TestJWT.expiring(at: Date().addingTimeInterval(-30))
+        withIsolatedSDK(accessToken: expiredToken) { sdk, stateDirectory in
+            let valid = writeLeftover(in: stateDirectory, withPayload: true, age: 120, id: "a-valid")
+            let stale = writeLeftover(in: stateDirectory, withPayload: true, age: 8 * 24 * 3600, id: "z-stale")
+            let orphan = writeLeftover(in: stateDirectory, withPayload: false, age: 120, id: "z-orphan")
+            withStubbedOutboxSession(sdk) {
+                var reportedStatus: Int?
+                sdk.onAuthError = { status, _ in reportedStatus = status }
+                StubURLProtocol.install { _ in .status(401) }
+
+                sdk.retryOutboxIfPossible()
+
+                XCTAssertTrue(waitUntil { reportedStatus != nil })
+                XCTAssertTrue(valid.itemExists)
+                XCTAssertTrue(valid.payloadExists)
+                XCTAssertFalse(stale.itemExists)
+                XCTAssertFalse(stale.payloadExists)
+                XCTAssertFalse(orphan.itemExists)
+                XCTAssertTrue(StubURLProtocol.requests(matching: "/sync").isEmpty)
+            }
+        }
+    }
+
     /// If the refresh loses the race with a regular sync, the pass is deferred and run
     /// when that sync releases the slot instead of being dropped by the async handoff.
     func testRefreshDelayedOutboxRetryRunsAfterSyncFinishes() {
@@ -194,6 +225,12 @@ final class OutboxRetryTests: XCTestCase {
 
                 XCTAssertTrue(waitUntil { generation != nil })
                 XCTAssertTrue(StubURLProtocol.requests(matching: "/sync").isEmpty)
+                XCTAssertTrue(waitUntil {
+                    sdk.outboxRetryLock.lock()
+                    let deferred = sdk.retryOutboxAfterSync
+                    sdk.outboxRetryLock.unlock()
+                    return deferred
+                }, "the refresh callback must defer the pass before the test releases the sync slot")
 
                 sdk.finishSync(generation: generation!)
 
@@ -256,6 +293,39 @@ final class OutboxRetryTests: XCTestCase {
                 XCTAssertTrue(leftover.itemExists)
                 XCTAssertTrue(leftover.payloadExists)
                 XCTAssertTrue(StubURLProtocol.requests(matching: "/sync").isEmpty)
+            }
+        }
+    }
+
+    /// Host auth-error handlers often install replacement credentials synchronously.
+    /// That replacement must continue the rejected pass instead of being swallowed by
+    /// the retry slot the pass still owns while `updateTokens` runs.
+    func testRejectedOutboxRefreshUsesCredentialsInstalledByAuthErrorHandler() {
+        let expiredToken = TestJWT.expiring(at: Date().addingTimeInterval(-30))
+        let replacementToken = TestJWT.expiring(at: Date().addingTimeInterval(3600))
+        withIsolatedSDK(accessToken: expiredToken) { sdk, stateDirectory in
+            _ = writeLeftover(in: stateDirectory, withPayload: true, age: 120)
+            withStubbedOutboxSession(sdk) {
+                var reportedStatus: Int?
+                sdk.onAuthError = { status, _ in
+                    reportedStatus = status
+                    sdk.updateTokens(accessToken: replacementToken, refreshToken: "replacement-refresh")
+                }
+                StubURLProtocol.install { request in
+                    if request.url?.path.hasSuffix("/token/refresh") == true {
+                        return .status(401)
+                    }
+                    return .status(200)
+                }
+
+                sdk.retryOutboxIfPossible()
+
+                XCTAssertTrue(waitUntil { !StubURLProtocol.requests(matching: "/sync").isEmpty })
+                XCTAssertEqual(reportedStatus, 401)
+                XCTAssertEqual(StubURLProtocol.requests(matching: "/token/refresh").count, 1)
+                let uploads = StubURLProtocol.requests(matching: "/sync")
+                XCTAssertEqual(uploads.count, 1)
+                XCTAssertEqual(uploads.first?.value(forHTTPHeaderField: "Authorization"), "Bearer \(replacementToken)")
             }
         }
     }

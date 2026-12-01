@@ -101,18 +101,25 @@ extension OpenWearablesHealthSDK {
                 // replaced those credentials while this stale refresh was in flight, the
                 // rejection belongs to the old credential pair and must not reauthenticate
                 // or drop the request.
+                let retryWithReplacementCredential: () -> Bool = {
+                    guard self.accessToken != startingAccessToken || self.refreshToken != startingRefreshToken,
+                          let replacementCredential = self.authCredential else { return false }
+                    self.prepareCredentialForAuthenticatedRequest(
+                        credential: replacementCredential,
+                        allowCredentialAfterSessionChange: allowCredentialAfterSessionChange,
+                        completion: completion
+                    )
+                    return true
+                }
+
                 if sessionMatches {
-                    let credentialsWereReplaced = self.accessToken != startingAccessToken || self.refreshToken != startingRefreshToken
-                    if credentialsWereReplaced, let replacementCredential = self.authCredential {
-                        self.prepareCredentialForAuthenticatedRequest(
-                            credential: replacementCredential,
-                            allowCredentialAfterSessionChange: allowCredentialAfterSessionChange,
-                            completion: completion
-                        )
-                        return
-                    }
+                    if retryWithReplacementCredential() { return }
                     self.logMessage("Token refresh rejected before request - auth is invalid")
                     self.emitAuthError(statusCode: 401)
+                    // Auth-error handlers commonly install replacement credentials
+                    // synchronously. That is still a replacement for this request, not a
+                    // reason to drop it.
+                    if retryWithReplacementCredential() { return }
                 }
                 completion(nil)
 

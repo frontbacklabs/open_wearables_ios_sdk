@@ -12,17 +12,18 @@ final class StubURLProtocol: URLProtocol {
         let status: Int
         let body: Data
         let error: Error?
+        let delay: TimeInterval
 
-        static func status(_ code: Int, _ json: String = "{}") -> Reply {
-            Reply(status: code, body: Data(json.utf8), error: nil)
+        static func status(_ code: Int, _ json: String = "{}", delay: TimeInterval = 0) -> Reply {
+            Reply(status: code, body: Data(json.utf8), error: nil, delay: delay)
         }
 
-        static func failure(_ error: Error) -> Reply {
-            Reply(status: 0, body: Data(), error: error)
+        static func failure(_ error: Error, delay: TimeInterval = 0) -> Reply {
+            Reply(status: 0, body: Data(), error: error, delay: delay)
         }
 
         /// Never responds, leaving the task in flight until something cancels it.
-        static let hang = Reply(status: hangStatus, body: Data(), error: nil)
+        static let hang = Reply(status: hangStatus, body: Data(), error: nil, delay: 0)
     }
 
     private static let hangStatus = -1
@@ -80,9 +81,13 @@ final class StubURLProtocol: URLProtocol {
 
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
 
+    private let cancellationLock = NSLock()
+    private var isCancelled = false
+
     override func startLoading() {
         // The provider is read under the lock but called outside it, so a test closure
         // is free to inspect `requests` without deadlocking.
+        let request = self.request
         let body = Self.readBody(from: request)
         StubURLProtocol.lock.lock()
         StubURLProtocol.seen.append(Recorded(request: request, body: body))
@@ -95,6 +100,22 @@ final class StubURLProtocol: URLProtocol {
         }
 
         if reply.status == StubURLProtocol.hangStatus { return }
+
+        if reply.delay > 0 {
+            DispatchQueue.global().asyncAfter(deadline: .now() + reply.delay) { [weak self] in
+                self?.deliver(reply: reply, for: request)
+            }
+            return
+        }
+
+        deliver(reply: reply, for: request)
+    }
+
+    private func deliver(reply: Reply, for request: URLRequest) {
+        cancellationLock.lock()
+        let cancelled = isCancelled
+        cancellationLock.unlock()
+        guard !cancelled else { return }
 
         if let error = reply.error {
             client?.urlProtocol(self, didFailWithError: error)
@@ -114,7 +135,11 @@ final class StubURLProtocol: URLProtocol {
         client?.urlProtocolDidFinishLoading(self)
     }
 
-    override func stopLoading() {}
+    override func stopLoading() {
+        cancellationLock.lock()
+        isCancelled = true
+        cancellationLock.unlock()
+    }
 
     /// `URLSession` turns `httpBody` into a stream before the protocol sees the request.
     private static func readBody(from request: URLRequest) -> Data {
