@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.17.0+fbl.3
+
 * **Proactive token refresh** (Front Back Labs fork): token-mode authenticated requests now decode the access token JWT's unverified `exp` claim and refresh first when the token is expired or within 90 seconds of expiry. This covers foreground sync uploads, legacy outbox/background-session retries, the sign-out disconnect, and remote sync logs when those are enabled. A rejected refresh emits `onAuthError` and does not send the dead token; a transient refresh failure falls back to the current token, and the reactive 401 refresh path remains as a safety net. Malformed tokens and tokens without `exp` keep the previous behavior, as does API-key auth.
 * **Remote sync logging is opt-in** (Front Back Labs fork): the SDK no longer POSTs sync diagnostics to `{host}/api/v1/sdk/users/{id}/logs` by default. Set `remoteSyncLoggingEnabled` (or pass it to `configure`) to opt in; the setting is persisted so background tasks in a fresh process use the same value before `configure` runs. Local `onLog` / console diagnostics are unchanged.
 
