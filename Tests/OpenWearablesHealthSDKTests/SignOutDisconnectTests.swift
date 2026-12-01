@@ -75,6 +75,30 @@ final class SignOutDisconnectTests: XCTestCase {
         }
     }
 
+    /// Proactive refresh is required for the disconnect, but sign-out is time-sensitive:
+    /// a hung refresh must not stretch the small disconnect budget by the foreground
+    /// session's much longer default timeout.
+    func testSignOutDisconnectStopsWaitingForHungRefresh() {
+        let expiredToken = TestJWT.expiring(at: Date().addingTimeInterval(-30))
+        withIsolatedSDK(accessToken: expiredToken) { sdk, _ in
+            let previousTimeout = OpenWearablesHealthSDK.disconnectTimeout
+            OpenWearablesHealthSDK.disconnectTimeout = 0.2
+            defer { OpenWearablesHealthSDK.disconnectTimeout = previousTimeout }
+
+            StubURLProtocol.install { request in
+                if request.url?.path.hasSuffix("/token/refresh") == true {
+                    return .hang
+                }
+                return .status(204)
+            }
+
+            sdk.signOut()
+
+            XCTAssertFalse(waitUntil(timeout: 0.6) { !disconnectRequests().isEmpty })
+            XCTAssertEqual(StubURLProtocol.requests(matching: "/token/refresh").count, 1)
+        }
+    }
+
     /// The disconnect is the final request of the session that is ending. Even though
     /// `signOut` clears local credentials while the proactive refresh is in flight, the
     /// refreshed token should still authenticate that one best-effort DELETE without

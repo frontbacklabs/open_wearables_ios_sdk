@@ -460,10 +460,10 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
         logMessage("Signed in: userId=\(userId), mode=\(authMode)")
     }
     
-    /// How long the sign-out disconnect may stay in flight. Shorter than the session
-    /// default, because the user has just signed out and the app may be dismissed
-    /// moments later - a request that has not landed by then never will.
-    private static let disconnectTimeout: TimeInterval = 10
+    /// Total budget for preparing and sending the sign-out disconnect. Shorter than
+    /// the session default, because the user has just signed out and the app may be
+    /// dismissed moments later - a request that has not landed by then never will.
+    internal static var disconnectTimeout: TimeInterval = 10
     
     /// Tells the backend the user deliberately disconnected, so the connection is not
     /// left looking healthy with a `last_synced_at` that never moves again.
@@ -482,11 +482,30 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
             return
         }
         
-        prepareCredentialForAuthenticatedRequest(
-            credential: credential,
-            allowCredentialAfterSessionChange: true
-        ) { [weak self] preparedCredential in
-            guard let self = self, let preparedCredential = preparedCredential else { return }
+        let preparationStartedAt = Date()
+        let completionLock = NSLock()
+        var preparationCompleted = false
+        let completePreparation: (String?, Bool) -> Void = { [weak self] preparedCredential, timedOut in
+            guard let self = self else { return }
+            completionLock.lock()
+            if preparationCompleted {
+                completionLock.unlock()
+                return
+            }
+            preparationCompleted = true
+            completionLock.unlock()
+
+            if timedOut {
+                self.logDiagnostic("Disconnect not sent - credential refresh timed out")
+                return
+            }
+            guard let preparedCredential = preparedCredential else { return }
+
+            let remainingTimeout = Self.disconnectTimeout - Date().timeIntervalSince(preparationStartedAt)
+            guard remainingTimeout > 0 else {
+                self.logDiagnostic("Disconnect not sent - credential refresh timed out")
+                return
+            }
             
             var request = self.buildRequest(
                 url: endpoint,
@@ -494,7 +513,7 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
                 credential: preparedCredential,
                 requestId: UUID().uuidString
             )
-            request.timeoutInterval = Self.disconnectTimeout
+            request.timeoutInterval = remainingTimeout
             
             self.foregroundSession.dataTask(with: request) { [weak self] _, response, error in
                 guard let self = self else { return }
@@ -509,6 +528,16 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
                     self.logDiagnostic("Disconnect rejected: HTTP \(status)")
                 }
             }.resume()
+        }
+
+        DispatchQueue.global().asyncAfter(deadline: .now() + Self.disconnectTimeout) {
+            completePreparation(nil, true)
+        }
+        prepareCredentialForAuthenticatedRequest(
+            credential: credential,
+            allowCredentialAfterSessionChange: true
+        ) { preparedCredential in
+            completePreparation(preparedCredential, false)
         }
     }
     
