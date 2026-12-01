@@ -20,6 +20,7 @@ internal class OpenWearablesHealthSdkKeychain {
     private static let trackedTypesKey = "trackedTypes"
     private static let appInstalledKey = "appInstalled"
     private static let syncDaysBackKey = "syncDaysBack"
+    private static let remoteSyncLoggingEnabledKey = "remoteSyncLoggingEnabled"
     
     // MARK: - Fresh Install Detection
     
@@ -123,6 +124,18 @@ internal class OpenWearablesHealthSdkKeychain {
 
     static func getCustomRefreshUrl() -> String? {
         return defaults.string(forKey: customRefreshUrlKey)
+    }
+
+    /// Remote sync diagnostics are opt-in in this fork. Persisted outside the
+    /// credential keychain so a background task in a fresh process reads the same
+    /// value even before the host app configures the SDK again.
+    static func saveRemoteSyncLoggingEnabled(_ enabled: Bool) {
+        defaults.set(enabled, forKey: remoteSyncLoggingEnabledKey)
+        defaults.synchronize()
+    }
+
+    static func getRemoteSyncLoggingEnabled() -> Bool {
+        return defaults.object(forKey: remoteSyncLoggingEnabledKey) as? Bool ?? false
     }
     
     // MARK: - Sync Active State

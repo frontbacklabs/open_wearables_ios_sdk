@@ -82,6 +82,7 @@ final class SyncSessionTrackingTests: XCTestCase {
     func testLogBodyCarriesSessionIdAndOmitsSyncType() {
         withIsolatedSDK { sdk, _ in
             let state = sdk.startNewSyncState(fullExport: true, types: [])
+            sdk.remoteSyncLoggingEnabled = true
             StubURLProtocol.install { _ in .status(202) }
 
             var finished = false

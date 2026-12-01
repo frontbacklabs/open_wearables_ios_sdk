@@ -119,4 +119,102 @@ final class OutboxRetryTests: XCTestCase {
             XCTAssertFalse(waitUntil(timeout: 1) { !leftover.itemExists })
         }
     }
+
+    /// Gives the outbox drain a stubbed foreground-configuration session. Production
+    /// uses a background session, but the enqueue decision being tested here is the
+    /// same `URLSession.uploadTask(with:fromFile:)` handoff.
+    private func withStubbedOutboxSession(
+        _ sdk: OpenWearablesHealthSDK,
+        _ body: () -> Void
+    ) {
+        let previousSession = sdk.session
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [StubURLProtocol.self]
+        let stubbedSession = URLSession(configuration: configuration, delegate: sdk, delegateQueue: nil)
+        sdk.session = stubbedSession
+        defer {
+            stubbedSession.invalidateAndCancel()
+            sdk.session = previousSession
+        }
+        body()
+    }
+
+    /// Leftover outbox files use the same token-mode rule as live sync: refresh first,
+    /// then hand the upload to the URL session with the new credential.
+    func testRefreshesExpiringTokenBeforeEnqueueingRetry() {
+        let expiredToken = TestJWT.expiring(at: Date().addingTimeInterval(-30))
+        withIsolatedSDK(accessToken: expiredToken) { sdk, stateDirectory in
+            _ = writeLeftover(in: stateDirectory, withPayload: true, age: 120)
+            withStubbedOutboxSession(sdk) {
+                StubURLProtocol.install { request in
+                    if request.url?.path.hasSuffix("/token/refresh") == true {
+                        return .status(200, #"{"access_token":"access-2","refresh_token":"refresh-2"}"#)
+                    }
+                    return .status(200)
+                }
+
+                sdk.retryOutboxIfPossible()
+
+                XCTAssertTrue(waitUntil { !StubURLProtocol.requests(matching: "/sync").isEmpty })
+                let recorded = StubURLProtocol.recorded
+                XCTAssertEqual(recorded.count, 2)
+                XCTAssertTrue(recorded.first?.request.url?.path.hasSuffix("/token/refresh") == true)
+                XCTAssertEqual(
+                    recorded.last?.request.value(forHTTPHeaderField: "Authorization"),
+                    "Bearer access-2"
+                )
+            }
+        }
+    }
+
+    /// A rejected proactive refresh must not send the dead access token. The files stay
+    /// on disk so a later `updateTokens` / retry pass can replay the same batch.
+    func testRejectedProactiveRefreshLeavesOutboxItemOnDisk() {
+        let expiredToken = TestJWT.expiring(at: Date().addingTimeInterval(-30))
+        withIsolatedSDK(accessToken: expiredToken) { sdk, stateDirectory in
+            let leftover = writeLeftover(in: stateDirectory, withPayload: true, age: 120)
+            withStubbedOutboxSession(sdk) {
+                var reportedStatus: Int?
+                sdk.onAuthError = { status, _ in reportedStatus = status }
+                StubURLProtocol.install { request in
+                    if request.url?.path.hasSuffix("/token/refresh") == true {
+                        return .status(401)
+                    }
+                    return .status(200)
+                }
+
+                sdk.retryOutboxIfPossible()
+
+                XCTAssertTrue(waitUntil { reportedStatus != nil })
+                XCTAssertEqual(reportedStatus, 401)
+                XCTAssertTrue(leftover.itemExists)
+                XCTAssertTrue(leftover.payloadExists)
+                XCTAssertTrue(StubURLProtocol.requests(matching: "/sync").isEmpty)
+            }
+        }
+    }
+
+    /// If the proactive refresh cannot reach the server, the outbox keeps the legacy
+    /// behavior and tries the current token; the reactive 401 path remains the backup.
+    func testOutboxRefreshNetworkErrorFallsBackToCurrentToken() {
+        let expiredToken = TestJWT.expiring(at: Date().addingTimeInterval(-30))
+        withIsolatedSDK(accessToken: expiredToken) { sdk, stateDirectory in
+            _ = writeLeftover(in: stateDirectory, withPayload: true, age: 120)
+            withStubbedOutboxSession(sdk) {
+                StubURLProtocol.install { request in
+                    if request.url?.path.hasSuffix("/token/refresh") == true {
+                        return .failure(URLError(.timedOut))
+                    }
+                    return .status(200)
+                }
+
+                sdk.retryOutboxIfPossible()
+
+                XCTAssertTrue(waitUntil { !StubURLProtocol.requests(matching: "/sync").isEmpty })
+                let uploads = StubURLProtocol.requests(matching: "/sync")
+                XCTAssertEqual(uploads.count, 1)
+                XCTAssertEqual(uploads.first?.value(forHTTPHeaderField: "Authorization"), "Bearer \(expiredToken)")
+            }
+        }
+    }
 }

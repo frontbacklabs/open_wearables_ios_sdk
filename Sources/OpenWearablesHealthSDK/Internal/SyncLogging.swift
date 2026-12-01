@@ -63,6 +63,10 @@ extension OpenWearablesHealthSDK {
         endDate: Date,
         completion: @escaping () -> Void
     ) {
+        guard remoteSyncLoggingEnabled else {
+            completion()
+            return
+        }
         guard let endpoint = logsEndpoint, let credential = authCredential else {
             completion()
             return
@@ -98,6 +102,7 @@ extension OpenWearablesHealthSDK {
     // MARK: - Per-Type End Log (fire-and-forget, called during sync as each type completes)
 
     internal func sendTypeEndLog(type: String, success: Bool, recordCount: Int, durationMs: Int) {
+        guard remoteSyncLoggingEnabled else { return }
         guard let endpoint = logsEndpoint, let credential = authCredential else { return }
 
         let endEvent: [String: Any] = [
@@ -136,6 +141,11 @@ extension OpenWearablesHealthSDK {
         body: [String: Any],
         completion: @escaping () -> Void
     ) {
+        guard remoteSyncLoggingEnabled else {
+            completion()
+            return
+        }
+        
         var body = body
         // Opens (or continues) the SyncRun. `syncType` is not on the logs schema yet,
         // so it stays off this body; the matching `/sync` batches carry both fields.
@@ -149,17 +159,24 @@ extension OpenWearablesHealthSDK {
             return
         }
 
-        var req = buildRequest(url: endpoint, credential: credential, requestId: UUID().uuidString)
-        req.httpBody = data
-
-        let task = foregroundSession.dataTask(with: req) { [weak self] _, response, error in
-            if let error = error {
-                self?.logMessage("Sync log error: \(error.localizedDescription)")
-            } else if let httpResponse = response as? HTTPURLResponse {
-                self?.logMessage("Sync log: HTTP \(httpResponse.statusCode)")
+        prepareCredentialForAuthenticatedRequest(credential: credential) { [weak self] preparedCredential in
+            guard let self = self, let preparedCredential = preparedCredential else {
+                completion()
+                return
             }
-            completion()
+            
+            var req = self.buildRequest(url: endpoint, credential: preparedCredential, requestId: UUID().uuidString)
+            req.httpBody = data
+
+            let task = self.foregroundSession.dataTask(with: req) { [weak self] _, response, error in
+                if let error = error {
+                    self?.logMessage("Sync log error: \(error.localizedDescription)")
+                } else if let httpResponse = response as? HTTPURLResponse {
+                    self?.logMessage("Sync log: HTTP \(httpResponse.statusCode)")
+                }
+                completion()
+            }
+            task.resume()
         }
-        task.resume()
     }
 }

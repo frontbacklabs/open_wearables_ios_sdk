@@ -28,6 +28,7 @@ extension XCTestCase {
         let previousCredentials = OpenWearablesHealthSdkKeychain.volatileStore
         let previousPersistedHost = OpenWearablesHealthSdkKeychain.getHost()
         let previousRefreshUrl = OpenWearablesHealthSdkKeychain.getCustomRefreshUrl()
+        let previousRemoteSyncLoggingEnabled = OpenWearablesHealthSdkKeychain.getRemoteSyncLoggingEnabled()
 
         let stateDirectory = FileManager.default.temporaryDirectory
             .appendingPathComponent("ow-sdk-tests-\(UUID().uuidString)", isDirectory: true)
@@ -45,6 +46,7 @@ extension XCTestCase {
             OpenWearablesHealthSdkKeychain.volatileStore = previousCredentials
             OpenWearablesHealthSdkKeychain.saveHost(previousPersistedHost)
             OpenWearablesHealthSdkKeychain.saveCustomRefreshUrl(previousRefreshUrl)
+            OpenWearablesHealthSdkKeychain.saveRemoteSyncLoggingEnabled(previousRemoteSyncLoggingEnabled)
             try? FileManager.default.removeItem(at: stateDirectory)
         }
 
@@ -61,6 +63,7 @@ extension XCTestCase {
         sdk.host = host
         OpenWearablesHealthSdkKeychain.saveHost(host)
         OpenWearablesHealthSdkKeychain.saveCustomRefreshUrl(nil)
+        OpenWearablesHealthSdkKeychain.saveRemoteSyncLoggingEnabled(false)
 
         body(sdk, stateDirectory)
     }

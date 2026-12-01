@@ -60,66 +60,83 @@ extension OpenWearablesHealthSDK {
         }
         
         let requestId = UUID().uuidString
-        var req = buildRequest(url: endpoint, credential: credential, requestId: requestId, syncContext: syncContext)
-        req.httpBody = payloadData
-        
-        self.logPayloadSummary(payloadData, label: "Sending")
-        
-        let task = foregroundSession.dataTask(with: req) { [weak self] data, response, error in
-            guard let self = self else { return }
-            
-            let completedTask = self.untrackSyncUpload(requestId: requestId)
-            let statusCode = (response as? HTTPURLResponse)?.statusCode
-            self.logUploadOutcome(
-                stage: "sync", requestId: requestId, declaredBytes: payloadData.count,
-                task: completedTask, statusCode: statusCode, error: error
-            )
-            
+        prepareCredentialForAuthenticatedRequest(credential: credential) { [weak self] preparedCredential in
+            guard let self = self else {
+                completion(false)
+                return
+            }
+            guard let preparedCredential = preparedCredential else {
+                completion(false)
+                return
+            }
             if self.isSyncCancelled(generation: generation) {
                 completion(false)
                 return
             }
             
-            if error != nil {
-                self.markNetworkError()
-                completion(false)
-                return
-            }
+            var req = self.buildRequest(
+                url: endpoint, credential: preparedCredential, requestId: requestId, syncContext: syncContext
+            )
+            req.httpBody = payloadData
             
-            guard let statusCode = statusCode else {
-                self.logMessage("No HTTP response")
-                self.markNetworkError()
-                completion(false)
-                return
-            }
+            self.logPayloadSummary(payloadData, label: "Sending")
             
-            if OpenWearablesHealthSDK.syncShouldAdvance(afterHTTPStatus: statusCode) {
-                completion(true)
-                return
-            }
-            
-            if statusCode == 401 {
-                self.handle401ForUpload(
-                    payloadData: payloadData,
-                    endpoint: endpoint,
-                    requestId: requestId,
-                    generation: generation,
-                    syncContext: syncContext,
-                    completion: completion
+            let task = self.foregroundSession.dataTask(with: req) { [weak self] data, response, error in
+                guard let self = self else { return }
+                
+                let completedTask = self.untrackSyncUpload(requestId: requestId)
+                let statusCode = (response as? HTTPURLResponse)?.statusCode
+                self.logUploadOutcome(
+                    stage: "sync", requestId: requestId, declaredBytes: payloadData.count,
+                    task: completedTask, statusCode: statusCode, error: error
                 )
-                return
+                
+                if self.isSyncCancelled(generation: generation) {
+                    completion(false)
+                    return
+                }
+                
+                if error != nil {
+                    self.markNetworkError()
+                    completion(false)
+                    return
+                }
+                
+                guard let statusCode = statusCode else {
+                    self.logMessage("No HTTP response")
+                    self.markNetworkError()
+                    completion(false)
+                    return
+                }
+                
+                if OpenWearablesHealthSDK.syncShouldAdvance(afterHTTPStatus: statusCode) {
+                    completion(true)
+                    return
+                }
+                
+                if statusCode == 401 {
+                    self.handle401ForUpload(
+                        payloadData: payloadData,
+                        endpoint: endpoint,
+                        requestId: requestId,
+                        generation: generation,
+                        syncContext: syncContext,
+                        completion: completion
+                    )
+                    return
+                }
+                
+                if let data = data, let errorBody = String(data: data, encoding: .utf8), !errorBody.isEmpty {
+                    let truncated = errorBody.count > 200 ? String(errorBody.prefix(200)) + "..." : errorBody
+                    self.logDiagnostic("HTTP \(statusCode) - \(truncated)")
+                }
+                
+                completion(false)
             }
             
-            if let data = data, let errorBody = String(data: data, encoding: .utf8), !errorBody.isEmpty {
-                let truncated = errorBody.count > 200 ? String(errorBody.prefix(200)) + "..." : errorBody
-                self.logDiagnostic("HTTP \(statusCode) - \(truncated)")
-            }
-            
-            completion(false)
+            self.trackSyncUpload(task, requestId: requestId)
+            task.resume()
         }
-        
-        trackSyncUpload(task, requestId: requestId)
-        task.resume()
     }
     
     /// Handles 401 response for combined uploads. The retry reuses `requestId` so both
@@ -150,12 +167,7 @@ extension OpenWearablesHealthSDK {
             }
             
             switch result {
-            case .success:
-                guard let newCredential = self.authCredential else {
-                    self.logMessage("Token refreshed but no credential available")
-                    completion(false)
-                    return
-                }
+            case .success(let newCredential):
                 self.logMessage("Token refreshed, retrying...")
                 
                 let retryKey = "\(requestId)#retry"
@@ -290,6 +302,22 @@ extension OpenWearablesHealthSDK {
     /// - items already enqueued in the background session are not enqueued again.
     internal func retryOutboxIfPossible() {
         guard let endpoint = self.syncEndpoint, let credential = self.authCredential else { return }
+        
+        if isSyncInProgress {
+            logMessage("Outbox retry skipped - sync in progress")
+            return
+        }
+        
+        prepareCredentialForAuthenticatedRequest(credential: credential) { [weak self] preparedCredential in
+            guard let self = self, let preparedCredential = preparedCredential else { return }
+            self.retryOutboxPass(endpoint: endpoint, credential: preparedCredential)
+        }
+    }
+    
+    private func retryOutboxPass(endpoint: URL, credential: String) {
+        // The refresh before this pass is asynchronous. If the session ended or was
+        // replaced while it ran, there is nothing safe to replay under this endpoint.
+        guard self.syncEndpoint == endpoint, self.authCredential != nil else { return }
         
         if isSyncInProgress {
             logMessage("Outbox retry skipped - sync in progress")
