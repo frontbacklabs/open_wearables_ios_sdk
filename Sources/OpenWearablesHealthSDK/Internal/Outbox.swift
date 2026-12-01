@@ -408,9 +408,8 @@ extension OpenWearablesHealthSDK {
             return
         }
         
-        if deferOutboxRetryIfSyncInProgress() {
+        if deferOutboxRetryIfSyncInProgress(finishingPass: true) {
             logMessage("Outbox retry deferred - sync in progress")
-            finishOutboxRetryPass()
             return
         }
         

@@ -185,6 +185,37 @@ final class ProactiveTokenRefreshTests: XCTestCase {
         }
     }
 
+    /// Signing the same user in again is still a new SDK session: it resets sync
+    /// state, so a batch prepared before that boundary must not be uploaded with the
+    /// fresh token afterward.
+    func testRejectedRefreshDoesNotSendPendingUploadWhenHandlerSignsInAgain() {
+        let expiredToken = TestJWT.expiring(at: Date().addingTimeInterval(-30))
+        let replacementToken = TestJWT.expiring(at: Date().addingTimeInterval(3600))
+        withIsolatedSDK(accessToken: expiredToken) { sdk, _ in
+            var reportedStatus: Int?
+            sdk.onAuthError = { status, _ in
+                reportedStatus = status
+                sdk.signIn(
+                    userId: "test-user",
+                    accessToken: replacementToken,
+                    refreshToken: "replacement-refresh",
+                    apiKey: nil
+                )
+            }
+
+            StubURLProtocol.install { request in
+                if request.url?.path.hasSuffix("/token/refresh") == true {
+                    return .status(401)
+                }
+                return .status(200)
+            }
+
+            XCTAssertEqual(upload(on: sdk, credential: expiredToken), false)
+            XCTAssertEqual(reportedStatus, 401)
+            XCTAssertTrue(StubURLProtocol.requests(matching: "/sync").isEmpty)
+        }
+    }
+
     func testProactiveRefreshNetworkErrorFallsBackToCurrentToken() {
         let expiredToken = TestJWT.expiring(at: Date().addingTimeInterval(-30))
         withIsolatedSDK(accessToken: expiredToken) { sdk, _ in

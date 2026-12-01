@@ -1781,7 +1781,10 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
     /// Atomically records an outbox retry when a sync owns the slot. Holding the sync
     /// lock while setting the flag closes the race where the sync finishes after the
     /// caller's check but before the flag is set, which would otherwise drop the retry.
-    internal func deferOutboxRetryIfSyncInProgress() -> Bool {
+    /// When a running pass defers, its retry slot must be released in the same critical
+    /// section: `finishSync` may consume the flag immediately, and seeing the old pass
+    /// still marked active would make that handoff a no-op.
+    internal func deferOutboxRetryIfSyncInProgress(finishingPass: Bool = false) -> Bool {
         syncLock.lock()
         guard isSyncing else {
             syncLock.unlock()
@@ -1789,6 +1792,9 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
         }
         outboxRetryLock.lock()
         retryOutboxAfterSync = true
+        if finishingPass {
+            isRetryingOutbox = false
+        }
         outboxRetryLock.unlock()
         syncLock.unlock()
         return true

@@ -25,6 +25,7 @@ extension XCTestCase {
         let previousSession: URLSession? = sdk.foregroundSession
         let previousHost = sdk.host
         let previousAuthErrorHandler = sdk.onAuthError
+        let previousLogHandler = sdk.onLog
         let previousCredentials = OpenWearablesHealthSdkKeychain.volatileStore
         let previousPersistedHost = OpenWearablesHealthSdkKeychain.getHost()
         let previousRefreshUrl = OpenWearablesHealthSdkKeychain.getCustomRefreshUrl()
@@ -40,6 +41,7 @@ extension XCTestCase {
         defer {
             StubURLProtocol.reset()
             sdk.onAuthError = previousAuthErrorHandler
+            sdk.onLog = previousLogHandler
             sdk.foregroundSession = previousSession
             sdk.stateDirectoryOverride = previousStateDirectory
             sdk.host = previousHost

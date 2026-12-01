@@ -117,9 +117,12 @@ extension OpenWearablesHealthSDK {
                     self.logMessage("Token refresh rejected before request - auth is invalid")
                     self.emitAuthError(statusCode: 401)
                     // Auth-error handlers commonly install replacement credentials
-                    // synchronously. That is still a replacement for this request, not a
-                    // reason to drop it.
-                    if retryWithReplacementCredential() { return }
+                    // synchronously. That is still a replacement for this request only
+                    // when it happens in the same session; signIn resets the session
+                    // boundary even when the same user signs back in.
+                    if self.currentSessionEpoch() == startingEpoch,
+                       self.userId == startingUserId,
+                       retryWithReplacementCredential() { return }
                 }
                 completion(nil)
 

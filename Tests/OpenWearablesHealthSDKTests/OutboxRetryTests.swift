@@ -242,6 +242,42 @@ final class OutboxRetryTests: XCTestCase {
         }
     }
 
+    /// `finishSync` can consume the deferral while the original pass is still unwinding.
+    /// Releasing the retry slot must be part of the same handoff, otherwise the sync
+    /// completion sees the old pass as active and the retry is dropped.
+    func testDeferredOutboxRetrySurvivesSyncFinishingDuringDeferral() {
+        let expiredToken = TestJWT.expiring(at: Date().addingTimeInterval(-30))
+        withIsolatedSDK(accessToken: expiredToken) { sdk, stateDirectory in
+            _ = writeLeftover(in: stateDirectory, withPayload: true, age: 120)
+            withStubbedOutboxSession(sdk) {
+                var generation: Int?
+                var finishInjected = false
+                sdk.onLog = { message in
+                    guard message == "Outbox retry deferred - sync in progress",
+                          !finishInjected,
+                          let generation = generation else { return }
+                    finishInjected = true
+                    sdk.finishSync(generation: generation)
+                }
+                StubURLProtocol.install { request in
+                    if request.url?.path.hasSuffix("/token/refresh") == true {
+                        generation = sdk.beginSyncRun()
+                        return .status(200, #"{"access_token":"access-2","refresh_token":"refresh-2"}"#)
+                    }
+                    return .status(200)
+                }
+
+                sdk.retryOutboxIfPossible()
+
+                XCTAssertTrue(waitUntil { finishInjected })
+                XCTAssertTrue(waitUntil { !StubURLProtocol.requests(matching: "/sync").isEmpty })
+                let uploads = StubURLProtocol.requests(matching: "/sync")
+                XCTAssertEqual(uploads.count, 1)
+                XCTAssertEqual(uploads.first?.value(forHTTPHeaderField: "Authorization"), "Bearer access-2")
+            }
+        }
+    }
+
     /// Leftover outbox files use the same token-mode rule as live sync: refresh first,
     /// then hand the upload to the URL session with the new credential.
     func testRefreshesExpiringTokenBeforeEnqueueingRetry() {
