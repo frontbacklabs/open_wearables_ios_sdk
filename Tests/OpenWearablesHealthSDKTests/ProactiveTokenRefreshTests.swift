@@ -127,6 +127,35 @@ final class ProactiveTokenRefreshTests: XCTestCase {
         }
     }
 
+    func testRejectedRefreshForReplacedCredentialsDoesNotEmitAuthErrorOrDropUpload() {
+        let expiredToken = TestJWT.expiring(at: Date().addingTimeInterval(-30))
+        let replacementToken = TestJWT.expiring(at: Date().addingTimeInterval(3600))
+        withIsolatedSDK(accessToken: expiredToken) { sdk, _ in
+            var reportedStatus: Int?
+            sdk.onAuthError = { status, _ in reportedStatus = status }
+
+            StubURLProtocol.install { request in
+                if request.url?.path.hasSuffix("/token/refresh") == true {
+                    // The host can win the race and install fresh credentials while the
+                    // refresh for their predecessors is still in flight.
+                    OpenWearablesHealthSdkKeychain.updateTokens(
+                        accessToken: replacementToken,
+                        refreshToken: "replacement-refresh"
+                    )
+                    return .status(401)
+                }
+                return .status(200)
+            }
+
+            XCTAssertEqual(upload(on: sdk, credential: expiredToken), true)
+            XCTAssertNil(reportedStatus)
+
+            let uploads = StubURLProtocol.requests(matching: "/sync")
+            XCTAssertEqual(uploads.count, 1)
+            XCTAssertEqual(uploads.first?.value(forHTTPHeaderField: "Authorization"), "Bearer \(replacementToken)")
+        }
+    }
+
     func testProactiveRefreshNetworkErrorFallsBackToCurrentToken() {
         let expiredToken = TestJWT.expiring(at: Date().addingTimeInterval(-30))
         withIsolatedSDK(accessToken: expiredToken) { sdk, _ in

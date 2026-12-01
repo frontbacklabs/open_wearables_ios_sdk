@@ -69,6 +69,8 @@ extension OpenWearablesHealthSDK {
 
         let startingEpoch = currentSessionEpoch()
         let startingUserId = userId
+        let startingAccessToken = accessToken
+        let startingRefreshToken = refreshToken
         logMessage("Access token expired or near expiry - refreshing before request")
 
         attemptTokenRefresh { [weak self] result in
@@ -95,8 +97,20 @@ extension OpenWearablesHealthSDK {
             case .authFailure:
                 // During signOut the host app is already ending the session; re-minting
                 // credentials then would be wrong. Otherwise this is exactly the signal
-                // the host app uses to replace rejected credentials.
+                // the host app uses to replace rejected credentials. If the host already
+                // replaced those credentials while this stale refresh was in flight, the
+                // rejection belongs to the old credential pair and must not reauthenticate
+                // or drop the request.
                 if sessionMatches {
+                    let credentialsWereReplaced = self.accessToken != startingAccessToken || self.refreshToken != startingRefreshToken
+                    if credentialsWereReplaced, let replacementCredential = self.authCredential {
+                        self.prepareCredentialForAuthenticatedRequest(
+                            credential: replacementCredential,
+                            allowCredentialAfterSessionChange: allowCredentialAfterSessionChange,
+                            completion: completion
+                        )
+                        return
+                    }
                     self.logMessage("Token refresh rejected before request - auth is invalid")
                     self.emitAuthError(statusCode: 401)
                 }
