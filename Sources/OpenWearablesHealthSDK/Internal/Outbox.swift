@@ -290,6 +290,33 @@ extension OpenWearablesHealthSDK {
     /// Items older than this are dropped - the data is re-fetched from HealthKit by
     /// the regular sync anyway, so there is no point in re-sending week-old batches.
     private static let outboxMaxItemAge: TimeInterval = 7 * 24 * 3600
+
+    private func isOutboxItemFile(_ url: URL) -> Bool {
+        url.pathExtension == "json" &&
+            (url.lastPathComponent.hasPrefix("item_") || url.lastPathComponent.hasPrefix("combined_item_"))
+    }
+
+    /// Cheap preflight before any network work. In particular, a fresh install must
+    /// not refresh an expiring token just because a background task asked whether the
+    /// legacy outbox exists.
+    private func hasRetryAgeOutboxItems() -> Bool {
+        let dir = outboxDir()
+        guard let files = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else {
+            return false
+        }
+        return files.contains { url in
+            guard isOutboxItemFile(url),
+                  let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+                  let modifiedAt = attrs[.modificationDate] as? Date else { return false }
+            return Date().timeIntervalSince(modifiedAt) >= Self.outboxMinRetryAge
+        }
+    }
+
+    private func scheduleOutboxRetryAfterSync() {
+        outboxRetryLock.lock()
+        retryOutboxAfterSync = true
+        outboxRetryLock.unlock()
+    }
     
     /// Retries pending outbox items through the *background* URLSession.
     ///
@@ -304,9 +331,12 @@ extension OpenWearablesHealthSDK {
         guard let endpoint = self.syncEndpoint, let credential = self.authCredential else { return }
         
         if isSyncInProgress {
-            logMessage("Outbox retry skipped - sync in progress")
+            logMessage("Outbox retry deferred - sync in progress")
+            scheduleOutboxRetryAfterSync()
             return
         }
+
+        guard hasRetryAgeOutboxItems() else { return }
         
         prepareCredentialForAuthenticatedRequest(credential: credential) { [weak self] preparedCredential in
             guard let self = self, let preparedCredential = preparedCredential else { return }
@@ -320,7 +350,8 @@ extension OpenWearablesHealthSDK {
         guard self.syncEndpoint == endpoint, self.authCredential != nil else { return }
         
         if isSyncInProgress {
-            logMessage("Outbox retry skipped - sync in progress")
+            logMessage("Outbox retry deferred - sync in progress")
+            scheduleOutboxRetryAfterSync()
             return
         }
         
@@ -351,10 +382,7 @@ extension OpenWearablesHealthSDK {
             let dir = self.outboxDir()
             guard let files = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else { return }
             
-            let itemFiles = files.filter {
-                $0.pathExtension == "json" &&
-                ($0.lastPathComponent.hasPrefix("item_") || $0.lastPathComponent.hasPrefix("combined_item_"))
-            }
+            let itemFiles = files.filter { self.isOutboxItemFile($0) }
             
             var enqueued = 0
             for itemURL in itemFiles {

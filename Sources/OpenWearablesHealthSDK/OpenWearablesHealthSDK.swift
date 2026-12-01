@@ -245,6 +245,7 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
     
     // Outbox retry state
     internal var isRetryingOutbox = false
+    internal var retryOutboxAfterSync = false
     internal let outboxRetryLock = NSLock()
     
     // Network monitoring
@@ -1752,11 +1753,22 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
     /// must not clear it, otherwise it would let a third run start on top of a live one.
     internal func finishSync(generation: Int) {
         syncLock.lock()
-        defer { syncLock.unlock() }
-        guard generation == syncGeneration else { return }
+        guard generation == syncGeneration else {
+            syncLock.unlock()
+            return
+        }
         isSyncing = false
         isInitialSyncInProgress = false
         cancelRequestedAt = nil
+        syncLock.unlock()
+
+        outboxRetryLock.lock()
+        let shouldRetryOutbox = retryOutboxAfterSync
+        retryOutboxAfterSync = false
+        outboxRetryLock.unlock()
+        if shouldRetryOutbox {
+            retryOutboxIfPossible()
+        }
     }
     
     /// Returns the remaining background execution time when the app is in the

@@ -139,6 +139,53 @@ final class OutboxRetryTests: XCTestCase {
         body()
     }
 
+    /// An empty legacy outbox has no authenticated work, so it must not cause a token
+    /// refresh merely because a background task asked whether there was anything to drain.
+    func testEmptyOutboxDoesNotRefreshExpiringToken() {
+        let expiredToken = TestJWT.expiring(at: Date().addingTimeInterval(-30))
+        withIsolatedSDK(accessToken: expiredToken) { sdk, _ in
+            StubURLProtocol.install { _ in .status(200) }
+
+            sdk.retryOutboxIfPossible()
+
+            XCTAssertFalse(
+                waitUntil(timeout: 0.3) { !StubURLProtocol.requests(matching: "/token/refresh").isEmpty },
+                "an empty outbox should be a no-op"
+            )
+        }
+    }
+
+    /// If the refresh loses the race with a regular sync, the pass is deferred and run
+    /// when that sync releases the slot instead of being dropped by the async handoff.
+    func testRefreshDelayedOutboxRetryRunsAfterSyncFinishes() {
+        let expiredToken = TestJWT.expiring(at: Date().addingTimeInterval(-30))
+        withIsolatedSDK(accessToken: expiredToken) { sdk, stateDirectory in
+            _ = writeLeftover(in: stateDirectory, withPayload: true, age: 120)
+            withStubbedOutboxSession(sdk) {
+                var generation: Int?
+                StubURLProtocol.install { request in
+                    if request.url?.path.hasSuffix("/token/refresh") == true {
+                        generation = sdk.beginSyncRun()
+                        return .status(200, #"{"access_token":"access-2","refresh_token":"refresh-2"}"#)
+                    }
+                    return .status(200)
+                }
+
+                sdk.retryOutboxIfPossible()
+
+                XCTAssertTrue(waitUntil { generation != nil })
+                XCTAssertTrue(StubURLProtocol.requests(matching: "/sync").isEmpty)
+
+                sdk.finishSync(generation: generation!)
+
+                XCTAssertTrue(waitUntil { !StubURLProtocol.requests(matching: "/sync").isEmpty })
+                let uploads = StubURLProtocol.requests(matching: "/sync")
+                XCTAssertEqual(uploads.count, 1)
+                XCTAssertEqual(uploads.first?.value(forHTTPHeaderField: "Authorization"), "Bearer access-2")
+            }
+        }
+    }
+
     /// Leftover outbox files use the same token-mode rule as live sync: refresh first,
     /// then hand the upload to the URL session with the new credential.
     func testRefreshesExpiringTokenBeforeEnqueueingRetry() {
