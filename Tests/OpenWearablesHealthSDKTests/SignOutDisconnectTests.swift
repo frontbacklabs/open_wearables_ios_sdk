@@ -96,6 +96,7 @@ final class SignOutDisconnectTests: XCTestCase {
 
             XCTAssertFalse(waitUntil(timeout: 0.6) { !disconnectRequests().isEmpty })
             XCTAssertEqual(StubURLProtocol.requests(matching: "/token/refresh").count, 1)
+            sdk.foregroundSession.invalidateAndCancel()
         }
     }
 
