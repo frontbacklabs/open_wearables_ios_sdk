@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+* **A finished type no longer re-sends its newest samples every round** (Front Back Labs fork): during the initial full export, types that already finished are fetched incrementally in every round until the whole export completes. When such a fetch drained the type, its new anchor was persisted but not kept for the rest of the run, and a type finished through anchor capture kept its head stream's older position. Each later round of that run re-fetched and re-uploaded the same samples. For a heavy account the export runs for days after a sign-in, so nearly every batch was a duplicate (FRO-6571). The anchor now advances in memory too.
+* **A finished history crawl no longer re-sends its last chunk** (Front Back Labs fork): a type completes only once its head stream drains too. Until then, a crawl that had reached its oldest sample left its cursor where its final chunk began, so every round (and every resumed run) re-fetched and re-uploaded that chunk. The cursor now parks at `.distantPast`.
+
 ## 0.17.0+fbl.3
 
 * **Proactive token refresh** (Front Back Labs fork): token-mode authenticated requests now decode the access token JWT's unverified `exp` claim and refresh first when the token is expired or within 90 seconds of expiry. This covers foreground sync uploads, legacy outbox/background-session retries, the sign-out disconnect, and remote sync logs when those are enabled. A rejected refresh emits `onAuthError` and does not send the dead token; a transient refresh failure falls back to the current token, and the reactive 401 refresh path remains as a safety net. Malformed tokens and tokens without `exp` keep the previous behavior, as does API-key auth.

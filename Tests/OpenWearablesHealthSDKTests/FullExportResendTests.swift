@@ -1,0 +1,287 @@
+import HealthKit
+import XCTest
+@testable import OpenWearablesHealthSDK
+
+/// FRO-6571: whole sync runs over an in-memory HealthKit store, counting how
+/// many uploaded records the server had already acknowledged.
+final class FullExportResendTests: XCTestCase {
+
+    /// In-memory HealthKit: samples per type in insertion order (the anchored
+    /// query's order); an anchor is the index of the next unread sample.
+    final class FakeHealthStore: HealthSampleQuerying {
+        private let lock = NSLock()
+        private var samples: [String: [HKSample]] = [:]
+        private var anchorValues: [Data: Int] = [:]
+
+        func add(_ new: [HKSample], to type: HKSampleType) {
+            lock.lock(); defer { lock.unlock() }
+            samples[type.identifier, default: []] += new
+        }
+
+        func index() -> [String: HKSample] {
+            lock.lock(); defer { lock.unlock() }
+            var out: [String: HKSample] = [:]
+            for s in samples.values.joined() { out[s.uuid.uuidString] = s }
+            return out
+        }
+
+
+        func newestFirst(type: HKSampleType, start: Date?, olderThan: Date?, limit: Int) -> [HKSample] {
+            lock.lock(); defer { lock.unlock() }
+            let page = Array((samples[type.identifier] ?? [])
+                .filter { s in start.map { s.endDate >= $0 } ?? true }
+                .filter { s in olderThan.map { s.endDate < $0 } ?? true }
+                .sorted { $0.endDate > $1.endDate }
+                .prefix(limit))
+            return page
+        }
+
+        func anchored(type: HKSampleType, start: Date?, anchor: HKQueryAnchor?, limit: Int)
+            -> (samples: [HKSample], newAnchor: HKQueryAnchor?) {
+            lock.lock(); defer { lock.unlock() }
+            let all = samples[type.identifier] ?? []
+            var index = anchor.map(value(of:)) ?? 0
+            var page: [HKSample] = []
+            while index < all.count, page.count < limit {
+                if start.map({ all[index].endDate >= $0 }) ?? true { page.append(all[index]) }
+                index += 1
+            }
+            return (page, makeAnchor(index))
+        }
+
+        private func makeAnchor(_ value: Int) -> HKQueryAnchor {
+            let anchor = HKQueryAnchor(fromValue: value)
+            let data = try! NSKeyedArchiver.archivedData(withRootObject: anchor, requiringSecureCoding: true)
+            anchorValues[data] = value
+            return anchor
+        }
+
+        private func value(of anchor: HKQueryAnchor) -> Int {
+            let data = try! NSKeyedArchiver.archivedData(withRootObject: anchor, requiringSecureCoding: true)
+            return anchorValues[data] ?? 0
+        }
+    }
+
+    private let heartRate = HKQuantityType(.heartRate)
+    private let steps = HKQuantityType(.stepCount)
+    private let energy = HKQuantityType(.activeEnergyBurned)
+    private let distance = HKQuantityType(.distanceWalkingRunning)
+    private let restingHeartRate = HKQuantityType(.restingHeartRate)
+    private let bpm = HKUnit.count().unitDivided(by: .minute())
+
+    private func samples(_ type: HKQuantityType, count: Int, every: TimeInterval, endingAt end: Date, unit: HKUnit, value: Double) -> [HKSample] {
+        (0..<count).map { i in
+            let at = end.addingTimeInterval(-Double(count - i) * every)
+            return HKQuantitySample(type: type, quantity: HKQuantity(unit: unit, doubleValue: value),
+                                    start: at, end: at.addingTimeInterval(1))
+        }
+    }
+
+    /// ~60k samples like a heavy Apple Watch user: weeks of heart rate (with
+    /// three days of it inside the head window), plus steps and energy whose
+    /// history is short enough that their crawl ends in the first round.
+    private func heavyUserStore(now: Date) -> FakeHealthStore {
+        let store = FakeHealthStore()
+        store.add(samples(heartRate, count: 55_000, every: 60, endingAt: now,
+                          unit: HKUnit.count().unitDivided(by: .minute()), value: 60), to: heartRate)
+        store.add(samples(steps, count: 3_000, every: 600, endingAt: now, unit: .count(), value: 100), to: steps)
+        store.add(samples(energy, count: 2_000, every: 900, endingAt: now, unit: .kilocalorie(), value: 5), to: energy)
+        return store
+    }
+
+    private func uploadedIds() -> [String] {
+        StubURLProtocol.recorded(matching: "/sync").flatMap { upload -> [String] in
+            guard let data = upload.json?["data"] as? [String: Any] else { return [] }
+            return ["records", "sleep", "workouts"].flatMap { key in
+                (data[key] as? [[String: Any]] ?? []).compactMap { $0["id"] as? String }
+            }
+        }
+    }
+
+    private struct RunStats { var batches = 0; var records = 0; var alreadyAcked = 0; var repeatedInRun = 0 }
+
+    /// One sync run. `failAfter` acknowledges that many batches, then fails the
+    /// next with a transport error, like a run cut off by backgrounding.
+    private func run(_ sdk: OpenWearablesHealthSDK, acked: inout Set<String>, failAfter: Int? = nil) -> RunStats {
+        let lock = NSLock()
+        var served = 0
+        StubURLProtocol.install { request in
+            guard request.url?.path.hasSuffix("/sync") == true else { return .status(200) }
+            lock.lock(); defer { lock.unlock() }
+            served += 1
+            if let failAfter, served > failAfter { return .failure(URLError(.networkConnectionLost)) }
+            return .status(200)
+        }
+        var finished = false
+        sdk.syncAll(fullExport: false, trigger: .restore) { finished = true }
+        XCTAssertTrue(waitUntil(timeout: 120) { finished })
+
+        let recorded = StubURLProtocol.recorded(matching: "/sync")
+        let okCount = failAfter.map { min($0, recorded.count) } ?? recorded.count
+        var stats = RunStats()
+        let ids = uploadedIds()
+        stats.batches = recorded.count
+        stats.records = ids.count
+        stats.alreadyAcked = ids.filter(acked.contains).count
+        stats.repeatedInRun = ids.count - Set(ids).count
+        // Only acknowledged batches count as delivered.
+        for (index, upload) in recorded.enumerated() {
+            let data = upload.json?["data"] as? [String: Any] ?? [:]
+            let batch = ["records", "sleep", "workouts"].flatMap { key in
+                (data[key] as? [[String: Any]] ?? []).compactMap { $0["id"] as? String }
+            }
+            if index < okCount { acked.formUnion(batch) }
+        }
+        return stats
+    }
+
+    private var savedChunkSizes: (Int, Int) = (0, 0)
+    private var savedTypes: [HKSampleType] = []
+
+    /// Foreground-sized rounds whatever state the test host is in.
+    private func install(_ store: FakeHealthStore, on sdk: OpenWearablesHealthSDK, types: [HKSampleType]? = nil) {
+        savedChunkSizes = (sdk.recordsPerChunk, sdk.backgroundChunkSize)
+        savedTypes = sdk.trackedTypes
+        sdk.recordsPerChunk = 2000
+        sdk.backgroundChunkSize = 2000
+        sdk.trackedTypes = types ?? [heartRate, steps, energy]
+        sdk.sampleQueryOverride = store
+        // A freshly connected account: no anchors, initial export not done.
+        sdk.resetAllAnchors()
+        sdk.clearSyncSession()
+        XCTAssertFalse(sdk.defaults.bool(forKey: sdk.fullDoneKey()))
+    }
+
+    private func uninstall(_ sdk: OpenWearablesHealthSDK) {
+        sdk.sampleQueryOverride = nil
+        sdk.trackedTypes = savedTypes
+        (sdk.recordsPerChunk, sdk.backgroundChunkSize) = savedChunkSizes
+    }
+
+    private func describe(_ label: String, _ s: RunStats) {
+        print("FRO6571 \(label): \(s.batches) batches, \(s.records) records, \(s.alreadyAcked) already acknowledged, \(s.repeatedInRun) repeated within the run")
+    }
+
+    /// The export is interrupted, then the device keeps recording for days
+    /// before the next open: every type's history crawl finishes within a few
+    /// rounds while its head stream still has days of arrivals to drain.
+    func testBacklogAfterTimeOfflineDoesNotResendFinishedCrawl() {
+        withIsolatedSDK { sdk, _ in
+            let now = Date()
+            let store = heavyUserStore(now: now)
+            install(store, on: sdk)
+            defer { uninstall(sdk) }
+
+            var acked = Set<String>()
+            describe("backlog interrupted", run(sdk, acked: &acked, failAfter: 5))
+            store.add(samples(heartRate, count: 20_000, every: 15, endingAt: now.addingTimeInterval(300_000),
+                              unit: HKUnit.count().unitDivided(by: .minute()), value: 62), to: heartRate)
+            store.add(samples(steps, count: 3_000, every: 100, endingAt: now.addingTimeInterval(300_000),
+                              unit: .count(), value: 80), to: steps)
+            store.add(samples(energy, count: 3_000, every: 100, endingAt: now.addingTimeInterval(300_000),
+                              unit: .kilocalorie(), value: 4), to: energy)
+            let resumed = run(sdk, acked: &acked)
+            describe("backlog resumed", resumed)
+            var seen = Set<String>(), buckets: [String: Int] = [:]
+            let byId = store.index()
+            for id in uploadedIds() where !seen.insert(id).inserted {
+                guard let s = byId[id] else { continue }
+                let age = now.timeIntervalSince(s.endDate) / 3600
+                let bucket = age < 0 ? "arrival" : age < 48 ? "<48h" : "older"
+                buckets["\(s.sampleType.identifier.replacingOccurrences(of: "HKQuantityTypeIdentifier", with: "")) \(bucket)", default: 0] += 1
+            }
+            print("FRO6571 backlog repeats by type: \(buckets.sorted { $0.key < $1.key })")
+            let total = 86_000
+            print("FRO6571 backlog delivered \(acked.count)/\(total) unique samples")
+
+            XCTAssertEqual(acked.count, total)
+            XCTAssertLessThan(Double(resumed.alreadyAcked + resumed.repeatedInRun), Double(total) * 0.1)
+        }
+    }
+
+    func testHeavyUserFullExportResendsAlmostNothing() {
+        withIsolatedSDK { sdk, _ in
+            let now = Date()
+            let store = heavyUserStore(now: now)
+            install(store, on: sdk)
+            defer { uninstall(sdk) }
+
+            var acked = Set<String>()
+            let interrupted = run(sdk, acked: &acked, failAfter: 5)
+            let resumed = run(sdk, acked: &acked)
+            let total = 60_000
+            describe("interrupted", interrupted)
+            describe("resumed", resumed)
+            print("FRO6571 delivered \(acked.count)/\(total) unique samples")
+
+            XCTAssertEqual(acked.count, total, "every sample delivered once the export finishes")
+            XCTAssertLessThan(Double(resumed.alreadyAcked), Double(total) * 0.05,
+                              "a resumed export re-sends at most a sliver of what was acknowledged")
+            XCTAssertTrue(sdk.defaults.bool(forKey: sdk.fullDoneKey()))
+
+            // The next open after the export finished only sends new samples.
+            store.add(samples(heartRate, count: 50, every: 1, endingAt: Date().addingTimeInterval(60),
+                              unit: HKUnit.count().unitDivided(by: .minute()), value: 61), to: heartRate)
+            let nextOpen = run(sdk, acked: &acked)
+            describe("next open", nextOpen)
+            XCTAssertEqual(nextOpen.records, 50)
+            XCTAssertEqual(nextOpen.alreadyAcked, 0)
+        }
+    }
+
+    /// The state after a sign-in on a heavy account: no anchors, initial export
+    /// not done, months of heart rate. The export then runs across many short
+    /// opens (foreground opens cut off after 25 batches, background launches
+    /// after 3) while the watch keeps recording between them. Every open must
+    /// make progress, the export must finish, and what was already
+    /// acknowledged must not go out again.
+    func testPostSignInExportConvergesAcrossManyOpens() {
+        withIsolatedSDK { sdk, _ in
+            let now = Date()
+            let store = FakeHealthStore()
+            store.add(samples(heartRate, count: 150_000, every: 60, endingAt: now, unit: bpm, value: 60), to: heartRate)
+            store.add(samples(steps, count: 6_000, every: 600, endingAt: now, unit: .count(), value: 100), to: steps)
+            store.add(samples(energy, count: 6_000, every: 600, endingAt: now, unit: .kilocalorie(), value: 5), to: energy)
+            store.add(samples(distance, count: 6_000, every: 600, endingAt: now, unit: .meter(), value: 70), to: distance)
+            store.add(samples(restingHeartRate, count: 100, every: 86_400, endingAt: now, unit: bpm, value: 55), to: restingHeartRate)
+            install(store, on: sdk, types: [heartRate, steps, energy, distance, restingHeartRate])
+            defer { uninstall(sdk) }
+
+            var total = 168_100
+            var acked = Set<String>()
+            var opens: [RunStats] = []
+            var clock = now
+            for open in 1...60 {
+                clock = clock.addingTimeInterval(3600)
+                store.add(samples(heartRate, count: 60, every: 60, endingAt: clock, unit: bpm, value: 61), to: heartRate)
+                for type in [steps, energy, distance] {
+                    store.add(samples(type, count: 60, every: 60, endingAt: clock,
+                                      unit: type == distance ? .meter() : type == energy ? .kilocalorie() : .count(),
+                                      value: 1), to: type)
+                }
+                total += 240
+                let foreground = open % 3 != 0
+                let stats = run(sdk, acked: &acked, failAfter: foreground ? 25 : 3)
+                opens.append(stats)
+                describe("open \(open) \(foreground ? "foreground" : "background")", stats)
+                // Past the first open's 48 h head/crawl overlap, a run sends
+                // each sample at most once.
+                if open > 1 { XCTAssertEqual(stats.repeatedInRun, 0, "open \(open) re-sent samples within the run") }
+                if sdk.defaults.bool(forKey: sdk.fullDoneKey()) { break }
+            }
+            let sent = opens.reduce(0) { $0 + $1.records }
+            let resent = opens.reduce(0) { $0 + $1.alreadyAcked + $1.repeatedInRun }
+            print("FRO6571 post-signIn: \(opens.count) opens, \(opens.reduce(0) { $0 + $1.batches }) batches, \(sent) records sent, \(resent) re-sent (\(resent * 100 / max(sent, 1))%), \(acked.count)/\(total) delivered, export done: \(sdk.defaults.bool(forKey: sdk.fullDoneKey()))")
+
+            XCTAssertTrue(sdk.defaults.bool(forKey: sdk.fullDoneKey()), "the post-sign-in export finishes")
+            XCTAssertEqual(acked.count, total, "every sample delivered")
+            XCTAssertLessThan(Double(resent), Double(sent) * 0.05, "almost nothing is sent twice")
+
+            store.add(samples(heartRate, count: 60, every: 60, endingAt: clock.addingTimeInterval(3600), unit: bpm, value: 62), to: heartRate)
+            let nextOpen = run(sdk, acked: &acked)
+            describe("open after the export", nextOpen)
+            XCTAssertEqual(nextOpen.records, 60)
+            XCTAssertEqual(nextOpen.alreadyAcked, 0)
+        }
+    }
+}

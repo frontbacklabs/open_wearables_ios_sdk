@@ -165,6 +165,9 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
     
     // MARK: - HealthKit State
     internal let healthStore = HKHealthStore()
+    /// Tests only: answers the sync loop's crawl, head and anchor-capture
+    /// queries in place of HealthKit.
+    internal var sampleQueryOverride: HealthSampleQuerying?
     internal var session: URLSession!
     internal var foregroundSession: URLSession!
     /// Where a sync round continues after its upload finishes. Serial, so the
@@ -1129,15 +1132,19 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
                 return
             }
             
-            // Update cursors for types that aren't done
-            for result in results where !result.isDone {
+            // Update cursors. An incremental fetch advances its anchor even when
+            // it drained the type: completed types are fetched again every round
+            // until the whole export finishes, and an anchor left behind made
+            // each of those rounds re-send the same samples (FRO-6571).
+            for result in results where result.isIncremental || !result.isDone {
                 if result.isIncremental {
                     if let anchor = result.newAnchor {
                         rrState.anchorCursors[result.type.identifier] = anchor
                     }
                 } else {
-                    // nextOlderThan is nil once the crawl finishes; a nil write
-                    // here would reset a head-draining type back to the newest.
+                    // A finished crawl parks its cursor at `.distantPast` (see
+                    // `crawlCursor`); a nil write here would reset a
+                    // head-draining type back to the newest.
                     if let nextOlderThan = result.nextOlderThan {
                         rrState.olderThanCursors[result.type.identifier] = nextOlderThan
                     }
@@ -1578,6 +1585,9 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
             }
             
             self.updateTypeProgress(typeIdentifier: type.identifier, sentInChunk: 0, isComplete: true, anchorData: anchorData)
+            // Later rounds of this run fetch the type incrementally from here,
+            // not from the head stream's position before its last chunk.
+            rrState.anchorCursors[type.identifier] = anchor
             rrState.completedTypes.insert(type.identifier)
             self.fireTypeCompletedLog(type.identifier)
             self.logMessage("  \(self.shortTypeName(type.identifier)): complete (anchor captured)")
@@ -1603,8 +1613,7 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
         
         let sortDescriptor = NSSortDescriptor(key: HKSampleSortIdentifierEndDate, ascending: false)
         
-        let query = HKSampleQuery(sampleType: type, predicate: predicate, limit: chunkLimit, sortDescriptors: [sortDescriptor]) {
-            [weak self] _, samplesOrNil, error in
+        let handle: ([HKSample]?, Error?) -> Void = { [weak self] samplesOrNil, error in
             autoreleasepool {
                 guard let self = self else { completion(false, [], nil, false); return }
                 
@@ -1629,16 +1638,39 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
                     return
                 }
                 
-                let isLastChunk = samples.count < chunkLimit
-                let nextOlderThan = isLastChunk ? nil : samples.last!.endDate
+                let cursor = Self.crawlCursor(
+                    afterChunkOf: samples.count, lastEndDate: samples.last!.endDate, chunkLimit: chunkLimit)
                 self.logMessage("  \(self.shortTypeName(type.identifier)): \(samples.count) samples (newest first)")
-                completion(true, samples, nextOlderThan, isLastChunk)
+                completion(true, samples, cursor.nextOlderThan, cursor.isDone)
             }
+        }
+
+        if let fake = sampleQueryOverride {
+            DispatchQueue.global().async {
+                handle(fake.newestFirst(type: type, start: startDate, olderThan: olderThan, limit: chunkLimit), nil)
+            }
+            return
+        }
+        let query = HKSampleQuery(sampleType: type, predicate: predicate, limit: chunkLimit, sortDescriptors: [sortDescriptor]) {
+            _, samplesOrNil, error in handle(samplesOrNil, error)
         }
         
         healthStore.execute(query)
     }
     
+    /// Where the newest-first crawl continues after a chunk. A full chunk moves
+    /// the cursor to its oldest sample. A short chunk ends the crawl and parks
+    /// the cursor at `.distantPast` instead of leaving it where this chunk began:
+    /// a type completes only once its head stream drains too, and a cursor left
+    /// in place made every round until then (and every resumed run) re-fetch and
+    /// re-upload this same final chunk. From `.distantPast` the next fetch is
+    /// empty, which reports the crawl done without sending anything.
+    internal static func crawlCursor(
+        afterChunkOf count: Int, lastEndDate: Date, chunkLimit: Int
+    ) -> (nextOlderThan: Date, isDone: Bool) {
+        count < chunkLimit ? (.distantPast, true) : (lastEndDate, false)
+    }
+
     private func fetchOneChunkIncremental(
         type: HKSampleType, anchor: HKQueryAnchor?, chunkLimit: Int, generation: Int,
         startBound: Date? = nil,
@@ -1651,8 +1683,8 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
             return HKQuery.predicateForSamples(withStart: start, end: nil, options: [])
         }()
         
-        let query = HKAnchoredObjectQuery(type: type, predicate: syncPredicate, anchor: anchor, limit: chunkLimit) {
-            [weak self] _, samplesOrNil, deletedObjects, newAnchor, error in
+        let handle: ([HKSample]?, [HKDeletedObject]?, HKQueryAnchor?, Error?) -> Void = {
+            [weak self] samplesOrNil, deletedObjects, newAnchor, error in
             autoreleasepool {
                 guard let self = self else { completion(false, [], nil, nil, false); return }
                 
@@ -1692,6 +1724,18 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
                 completion(true, samples, newAnchor, anchorData, isLastChunk)
             }
         }
+
+        if let fake = sampleQueryOverride {
+            let start = startBound ?? syncStartDate()
+            DispatchQueue.global().async {
+                let page = fake.anchored(type: type, start: start, anchor: anchor, limit: chunkLimit)
+                handle(page.samples, [], page.newAnchor, nil)
+            }
+            return
+        }
+        let query = HKAnchoredObjectQuery(type: type, predicate: syncPredicate, anchor: anchor, limit: chunkLimit) {
+            _, samplesOrNil, deletedObjects, newAnchor, error in handle(samplesOrNil, deletedObjects, newAnchor, error)
+        }
         
         healthStore.execute(query)
     }
@@ -1708,8 +1752,8 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
             guard let start = syncStartDate() else { return nil }
             return HKQuery.predicateForSamples(withStart: start, end: nil, options: [])
         }()
-        let query = HKAnchoredObjectQuery(type: type, predicate: syncPredicate, anchor: anchor, limit: limit) {
-            [weak self] _, samples, deletedObjects, newAnchor, error in
+        let handle: ([HKSample]?, [HKDeletedObject]?, HKQueryAnchor?, Error?) -> Void = {
+            [weak self] samples, deletedObjects, newAnchor, error in
             guard let self = self else { completion(nil); return }
             
             if let error = error {
@@ -1733,6 +1777,18 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
             } else {
                 completion(newAnchor)
             }
+        }
+
+        if let fake = sampleQueryOverride {
+            let start = syncStartDate()
+            DispatchQueue.global().async {
+                let page = fake.anchored(type: type, start: start, anchor: anchor, limit: limit)
+                handle(page.samples, [], page.newAnchor, nil)
+            }
+            return
+        }
+        let query = HKAnchoredObjectQuery(type: type, predicate: syncPredicate, anchor: anchor, limit: limit) {
+            _, samples, deletedObjects, newAnchor, error in handle(samples, deletedObjects, newAnchor, error)
         }
         healthStore.execute(query)
     }
