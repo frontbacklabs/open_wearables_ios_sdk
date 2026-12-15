@@ -102,13 +102,21 @@ final class FullExportResendTests: XCTestCase {
 
     /// One sync run. `failAfter` acknowledges that many batches, then fails the
     /// next with a transport error, like a run cut off by backgrounding.
-    private func run(_ sdk: OpenWearablesHealthSDK, acked: inout Set<String>, failAfter: Int? = nil) -> RunStats {
+    /// `onFirstBatch` fires while the first upload is in flight - the moment a
+    /// sample written "now" lands after the round's fetches but before the
+    /// round's upload completes.
+    private func run(_ sdk: OpenWearablesHealthSDK, acked: inout Set<String>, failAfter: Int? = nil, onFirstBatch: (() -> Void)? = nil) -> RunStats {
         let lock = NSLock()
         var served = 0
+        var firstBatchFired = false
         StubURLProtocol.install { request in
             guard request.url?.path.hasSuffix("/sync") == true else { return .status(200) }
             lock.lock(); defer { lock.unlock() }
             served += 1
+            if !firstBatchFired {
+                firstBatchFired = true
+                onFirstBatch?()
+            }
             if let failAfter, served > failAfter { return .failure(URLError(.networkConnectionLost)) }
             return .status(200)
         }
@@ -226,6 +234,42 @@ final class FullExportResendTests: XCTestCase {
             describe("next open", nextOpen)
             XCTAssertEqual(nextOpen.records, 50)
             XCTAssertEqual(nextOpen.alreadyAcked, 0)
+        }
+    }
+
+    /// A sample that lands in HealthKit after a type's final head-stream drain
+    /// but before its completion is persisted must still reach the server. The
+    /// old completion path walked an anchored query to "now" and persisted the
+    /// walked position without uploading what it walked past, so a reading
+    /// inserted in that window was never fetched again - the anchor already
+    /// covered it (FRO-6571).
+    func testArrivalDuringFinalUploadStillReachesServer() {
+        withIsolatedSDK { sdk, _ in
+            let now = Date()
+            let store = FakeHealthStore()
+            // Type B: big enough to keep backfilling for many rounds after A finishes.
+            store.add(samples(heartRate, count: 40_000, every: 60, endingAt: now, unit: bpm, value: 60), to: heartRate)
+            // Type A: tiny, and older than the 48 h head window, so its round-1
+            // head stream drains empty and its crawl finishes in the first round.
+            store.add(samples(steps, count: 100, every: 600, endingAt: now.addingTimeInterval(-72 * 3600), unit: .count(), value: 100), to: steps)
+            install(store, on: sdk, types: [heartRate, steps])
+            defer { uninstall(sdk) }
+
+            // The arrival: one new steps sample written while A's final upload
+            // is in flight - after its head stream drained, before completion
+            // is persisted.
+            let arrival = samples(steps, count: 1, every: 1, endingAt: now.addingTimeInterval(5), unit: .count(), value: 42)
+            let arrivalId = arrival[0].uuid.uuidString
+            let stepsType = steps
+            var acked = Set<String>()
+            let stats = run(sdk, acked: &acked, onFirstBatch: { store.add(arrival, to: stepsType) })
+            describe("arrival during final upload", stats)
+
+            XCTAssertTrue(sdk.defaults.bool(forKey: sdk.fullDoneKey()), "the export finishes")
+            let ids = uploadedIds()
+            XCTAssertEqual(ids.filter { $0 == arrivalId }.count, 1,
+                           "the arrival is uploaded exactly once, not skipped by anchor capture")
+            XCTAssertEqual(acked.count, 40_101, "every sample delivered once the export finishes")
         }
     }
 

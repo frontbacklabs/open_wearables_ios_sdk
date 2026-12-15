@@ -95,8 +95,9 @@ helper, or partial coverage is not an equivalent implementation.
    the same round; completed types continue incremental polling while other
    types backfill. Bound the head to session creation minus 48 hours, clamped
    to `syncStartDate()`. Divide the round budget across both channels, and
-   don't persist a type as complete until both channels drain and a valid
-   anchor is captured. Keep generation checks and persist progress for
+   don't persist a type as complete until both channels drain and the
+   drained head-stream anchor is persisted. Keep generation checks and
+   persist progress for
    sample-bearing batches only after a successful upload, including the head
    anchor in `pendingAnchorData` via
    [Session.swift](Sources/OpenWearablesHealthSDK/Internal/Session.swift).
@@ -109,11 +110,15 @@ helper, or partial coverage is not an equivalent implementation.
    [OpenWearablesHealthSDK.swift](Sources/OpenWearablesHealthSDK/OpenWearablesHealthSDK.swift),
    `crawlCursor` parks a drained history crawl at `.distantPast` (FRO-6571).
    In `processNextRound`, advance `RoundRobinState.anchorCursors` even for
-   incremental results that drained a type. `captureAnchorsForDoneTypes`
-   starts `captureCurrentAnchor` at the existing head anchor and retains the
-   captured anchor both in memory and in resumable progress. Dropping either
-   cursor fix can resend the last history chunk or newest incremental samples
-   every round, including after a pause and resume. Preserve the
+   incremental results that drained a type. `completeExportedTypes` persists
+   the drained head-stream anchor as the completion anchor, in memory and in
+   resumable progress - never a position walked past samples that were not
+   uploaded. Walking the anchor to "now" at completion skipped samples that
+   arrived after the final head fetch (FRO-6571), so the capture walk
+   (`captureCurrentAnchor`) remains only as a fallback when the finishing
+   round produced no head anchor (its query errored). Dropping either cursor
+   fix can resend the last history chunk or newest incremental samples every
+   round, including after a pause and resume. Preserve the
    [HealthSampleQuerying.swift](Sources/OpenWearablesHealthSDK/Internal/HealthSampleQuerying.swift)
    / `sampleQueryOverride` seam that exercises both queries without HealthKit.
    Regression: `CrawlCursorTests` and `FullExportResendTests`.
