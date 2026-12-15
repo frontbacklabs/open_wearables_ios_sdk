@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+* **A finished type completes at the anchor its head stream drained at** (Front Back Labs fork): during the initial full export, completing a type walked an anchored query to "now" and persisted that position. The walk only discarded samples; it never uploaded them. A reading inserted after the type's final head-stream fetch but before completion was walked past without being uploaded, and because the persisted anchor already covered it, no later incremental sync ever fetched it - the reading was permanently missing from the backend (FRO-6571). Completion now persists the drained head-stream anchor, which covers exactly the samples already uploaded, so an arrival after the drain stays ahead of the anchor and goes out in the next round's incremental flush. The capture walk remains only as a fallback for a type whose head query errored. Regression: `FullExportResendTests` (`testArrivalDuringFinalUploadStillReachesServer`). Candidate for upstreaming.
+
 ## 0.17.0+fbl.4
 
 * **A finished type no longer re-sends its newest samples every round** (Front Back Labs fork): during the initial full export, types that already finished are fetched incrementally in every round until the whole export completes. When such a fetch drained the type, its new anchor was persisted but not kept for the rest of the run, and a type finished through anchor capture kept its head stream's older position. Each later round of that run re-fetched and re-uploaded the same samples. For a heavy account the export runs for days after a sign-in, so nearly every batch was a duplicate (FRO-6571). The anchor now advances in memory too.

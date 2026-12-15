@@ -1163,20 +1163,20 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
                     self.updateTypeProgress(typeIdentifier: result.type.identifier, sentInChunk: 0, isComplete: true, anchorData: result.anchorData)
                 }
                 rrState.completedTypes.insert(result.type.identifier)
-                if fullExport && !result.isIncremental { self.fireTypeCompletedLog(result.type.identifier) }
             }
             
             // Phase 2: Build combined payload from all types that returned data
             let withData = results.filter { !$0.samples.isEmpty }
             let allSamples = withData.flatMap { $0.samples }
             
-            // Anchor capture walks history to position the incremental cursor;
-            // incremental results already carry the new anchor from their query.
-            let doneTypesForAnchorCapture = results.filter { $0.isDone && !$0.isIncremental }.map { $0.type }
+            // Full-export types whose crawl and head stream both drained in this
+            // round are completed below at their drained head-stream anchor.
+            // Incremental results already carry the new anchor from their query.
+            let doneForCompletion = results.filter { $0.isDone && !$0.isIncremental }
             
             if allSamples.isEmpty {
-                if fullExport && !doneTypesForAnchorCapture.isEmpty {
-                    self.captureAnchorsForDoneTypes(types: doneTypesForAnchorCapture, index: 0, rrState: rrState) { captureOk in
+                if fullExport && !doneForCompletion.isEmpty {
+                    self.completeExportedTypes(results: doneForCompletion, index: 0, rrState: rrState) { captureOk in
                         guard captureOk else { completion(false); return }
                         self.processNextRound(
                             types: types, fullExport: fullExport, endpoint: endpoint,
@@ -1266,10 +1266,10 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
                             }
                         }
 
-                        // Phase 4: For full export, capture anchors for done types
-                        let fullExportDone = withData.filter { $0.isDone && !$0.isIncremental }.map { $0.type } + doneTypesForAnchorCapture.filter { t in !withData.contains(where: { $0.type == t }) }
-                        if fullExport && !fullExportDone.isEmpty {
-                            self.captureAnchorsForDoneTypes(types: fullExportDone, index: 0, rrState: rrState) { captureOk in
+                        // Phase 4: For full export, complete done types at their
+                        // drained head-stream anchor
+                        if fullExport && !doneForCompletion.isEmpty {
+                            self.completeExportedTypes(results: doneForCompletion, index: 0, rrState: rrState) { captureOk in
                                 guard captureOk else { completion(false); return }
                                 self.processNextRound(
                                     types: types, fullExport: fullExport, endpoint: endpoint,
@@ -1550,22 +1550,50 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
         }
     }
     
-    // MARK: - Capture anchors for completed full-export types
+    // MARK: - Complete full-export types at their drained head-stream anchor
     
-    private func captureAnchorsForDoneTypes(
-        types: [HKSampleType], index: Int, rrState: RoundRobinState,
+    /// Marks full-export types whose crawl and head stream both drained this
+    /// round as complete. Completion persists the anchor the drained head stream
+    /// ended at: that position covers exactly the samples already uploaded, so a
+    /// sample that arrives between the type's final head fetch and its completion
+    /// stays ahead of the anchor and is fetched by the next round's incremental
+    /// flush. Walking the anchor to "now" at completion (the old capture) advanced
+    /// it past such arrivals without uploading them, permanently skipping them on
+    /// every later incremental sync (FRO-6571).
+    ///
+    /// The capture walk remains as a fallback for a type whose head fetch finished
+    /// without a usable anchor because its query errored and the type was skipped.
+    private func completeExportedTypes(
+        results: [TypeRoundResult], index: Int, rrState: RoundRobinState,
         completion: @escaping (Bool) -> Void
     ) {
-        guard index < types.count else {
+        guard index < results.count else {
             completion(true)
             return
         }
         
-        let type = types[index]
-        // Continue from the head-stream anchor when the type has one: the stream
-        // already holds an insertion-order position, so capture only walks the
-        // remainder instead of re-reading all history - and no arrival between
-        // the stream's position and now can be skipped.
+        let result = results[index]
+        let type = result.type
+        let drainedAnchorData = result.anchorData ?? result.newAnchor.flatMap {
+            try? NSKeyedArchiver.archivedData(withRootObject: $0, requiringSecureCoding: true)
+        }
+        if let drainedAnchor = result.newAnchor, let anchorData = drainedAnchorData {
+            self.updateTypeProgress(typeIdentifier: type.identifier, sentInChunk: 0, isComplete: true, anchorData: anchorData)
+            // Later rounds of this run fetch the type incrementally from exactly
+            // where the drained head stream ended - never ahead of an arrival the
+            // upload has not covered yet.
+            rrState.anchorCursors[type.identifier] = drainedAnchor
+            rrState.completedTypes.insert(type.identifier)
+            self.fireTypeCompletedLog(type.identifier)
+            self.logMessage("  \(self.shortTypeName(type.identifier)): complete (at drained head anchor)")
+            self.completeExportedTypes(results: results, index: index + 1, rrState: rrState, completion: completion)
+            return
+        }
+        
+        // Fallback: no drained anchor from this round. Continue from the
+        // head-stream anchor when the type has one: the stream already holds an
+        // insertion-order position, so capture only walks the remainder instead
+        // of re-reading all history.
         captureCurrentAnchor(for: type, startAnchor: rrState.anchorCursors[type.identifier]) { [weak self] anchor in
             guard let self = self else { completion(false); return }
             if self.isSyncCancelled(generation: rrState.generation) {
@@ -1585,13 +1613,11 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
             }
             
             self.updateTypeProgress(typeIdentifier: type.identifier, sentInChunk: 0, isComplete: true, anchorData: anchorData)
-            // Later rounds of this run fetch the type incrementally from here,
-            // not from the head stream's position before its last chunk.
             rrState.anchorCursors[type.identifier] = anchor
             rrState.completedTypes.insert(type.identifier)
             self.fireTypeCompletedLog(type.identifier)
             self.logMessage("  \(self.shortTypeName(type.identifier)): complete (anchor captured)")
-            self.captureAnchorsForDoneTypes(types: types, index: index + 1, rrState: rrState, completion: completion)
+            self.completeExportedTypes(results: results, index: index + 1, rrState: rrState, completion: completion)
         }
     }
     
