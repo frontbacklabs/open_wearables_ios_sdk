@@ -16,6 +16,7 @@ extension XCTestCase {
         userId: String = "test-user",
         accessToken: String? = "access-1",
         refreshToken: String? = "refresh-1",
+        refreshRetryDelays: [TimeInterval] = [],
         host: String = "https://sync.example.test",
         _ body: (OpenWearablesHealthSDK, URL) -> Void
     ) {
@@ -24,6 +25,9 @@ extension XCTestCase {
         let previousStateDirectory = sdk.stateDirectoryOverride
         let previousSession: URLSession? = sdk.foregroundSession
         let previousHost = sdk.host
+        let previousDelays = sdk.refreshRetryDelays
+        let previousSchedule = sdk.scheduleRefreshRetry
+        let previousClock = sdk.refreshNow
         let previousTasks = sdk.refreshBackgroundTasks
         let previousAuthErrorHandler = sdk.onAuthError
         let previousLogHandler = sdk.onLog
@@ -41,6 +45,9 @@ extension XCTestCase {
 
         defer {
             StubURLProtocol.reset()
+            sdk.refreshRetryDelays = previousDelays
+            sdk.scheduleRefreshRetry = previousSchedule
+            sdk.refreshNow = previousClock
             sdk.refreshBackgroundTasks = previousTasks
             sdk.onAuthError = previousAuthErrorHandler
             sdk.onLog = previousLogHandler
@@ -54,6 +61,8 @@ extension XCTestCase {
             try? FileManager.default.removeItem(at: stateDirectory)
         }
 
+        // Existing single-attempt fixtures script one response per trigger.
+        sdk.refreshRetryDelays = refreshRetryDelays
         sdk.stateDirectoryOverride = stateDirectory
         sdk.foregroundSession = URLSession(
             configuration: configuration, delegate: nil, delegateQueue: .main

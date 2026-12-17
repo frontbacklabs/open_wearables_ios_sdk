@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Security
 
@@ -8,6 +9,7 @@ struct KeychainBackend {
     var add = SecItemAdd
     var copyMatching = SecItemCopyMatching
     var delete = SecItemDelete
+    var randomBytes = SecRandomCopyBytes
 }
 
 /// Secure storage for credentials using iOS Keychain
@@ -21,6 +23,9 @@ internal class OpenWearablesHealthSdkKeychain {
     // MARK: - Keys
     private static let accessTokenKey = "accessToken"
     private static let refreshTokenKey = "refreshToken"
+    private static let proofKey = "refreshIdempotencyKey"
+    // Only used when the write failed. Access under credentialLock.
+    private static var unsavedProof: String?
     private static let userIdKey = "userId"
     private static let apiKeyKey = "apiKey"
     private static let baseUrlKey = "baseUrl"
@@ -45,6 +50,8 @@ internal class OpenWearablesHealthSdkKeychain {
             if hasSession() {
                 NSLog("[OpenWearablesHealthSDK] App reinstalled - clearing stale Keychain data")
                 clearAll()
+            } else {
+                credentialLock.withLock { clearRefreshProof() }
             }
             
             defaults.set(true, forKey: appInstalledKey)
@@ -57,7 +64,11 @@ internal class OpenWearablesHealthSdkKeychain {
     static func saveCredentials(userId: String, accessToken: String? = nil, refreshToken: String? = nil) {
         save(key: userIdKey, value: userId)
         if let refreshToken = refreshToken {
-            save(key: refreshTokenKey, value: refreshToken)
+            if save(key: refreshTokenKey, value: refreshToken) {
+                clearRefreshProof()
+            }
+        } else {
+            clearRefreshProof()
         }
         if let accessToken = accessToken {
             save(key: accessTokenKey, value: accessToken)
@@ -80,14 +91,66 @@ internal class OpenWearablesHealthSdkKeychain {
     
     // MARK: - Update Tokens (after refresh)
     
-    static func updateTokens(accessToken: String, refreshToken: String?) {
-        // A stale access token can be refreshed. A spent refresh token cannot.
-        if let refreshToken = refreshToken {
-            save(key: refreshTokenKey, value: refreshToken)
+    static func updateTokens(accessToken: String, refreshToken: String?, completingRefresh: Bool = false) {
+        // Preserve the proof until the replacement is durable, even on write failure.
+        let replacesToken = !completingRefresh && refreshToken.map { $0 != getRefreshToken() } == true
+        let savedRefresh = refreshToken.map { save(key: refreshTokenKey, value: $0) } ?? true
+        let savedAccess = save(key: accessTokenKey, value: accessToken)
+        if savedRefresh && (replacesToken || (completingRefresh && savedAccess)) {
+            clearRefreshProof()
         }
-        save(key: accessTokenKey, value: accessToken)
     }
-    
+
+    // MARK: - Refresh replay (caller holds credentialLock)
+
+    private static func proofPrefix(for token: String) -> String {
+        Data(SHA256.hash(data: Data(token.utf8))).base64EncodedString() + "."
+    }
+
+    private static func generateProof() -> String? {
+        var bytes = [UInt8](repeating: 0, count: 32)
+        guard backend.randomBytes(kSecRandomDefault, bytes.count, &bytes) == errSecSuccess else {
+            return nil
+        }
+        return Data(bytes).base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+    }
+
+    static func refreshProof(for token: String) -> (key: String?, persisted: Bool) {
+        let prefix = proofPrefix(for: token)
+        var reusable: String?
+        if let record = unsavedProof ?? load(key: proofKey), record.hasPrefix(prefix) {
+            let candidate = String(record.dropFirst(prefix.count))
+            if candidate.range(of: #"\A[A-Za-z0-9_-]{22,128}\z"#, options: .regularExpression) != nil {
+                if unsavedProof == nil { return (candidate, true) }
+                reusable = candidate
+            }
+        }
+        guard let key = reusable ?? generateProof() else { return (nil, false) }
+        let record = prefix + key
+        let persisted = save(key: proofKey, value: record)
+        unsavedProof = persisted ? nil : record
+        return (key, persisted)
+    }
+
+    static func retrySavingRefreshProof(for token: String, key: String) {
+        guard let record = unsavedProof, record == proofPrefix(for: token) + key else { return }
+        if save(key: proofKey, value: record) {
+            unsavedProof = nil
+        }
+    }
+
+    static func clearRefreshProof(for token: String? = nil) {
+        if let token {
+            guard let record = unsavedProof ?? load(key: proofKey),
+                  record.hasPrefix(proofPrefix(for: token)) else { return }
+        }
+        unsavedProof = nil
+        if load(key: proofKey) != nil { delete(key: proofKey) }
+    }
+
     static func hasSession() -> Bool {
         guard getUserId() != nil else { return false }
         return getAccessToken() != nil || getApiKey() != nil
@@ -200,6 +263,8 @@ internal class OpenWearablesHealthSdkKeychain {
         credentialLock.withLock {
             delete(key: accessTokenKey)
             delete(key: refreshTokenKey)
+            unsavedProof = nil
+            delete(key: proofKey)
             delete(key: userIdKey)
             delete(key: apiKeyKey)
         }
@@ -223,7 +288,8 @@ internal class OpenWearablesHealthSdkKeychain {
         ]
     }
 
-    private static func save(key: String, value: String) {
+    @discardableResult
+    private static func save(key: String, value: String) -> Bool {
         let item = query(for: key)
         let attributes: [String: Any] = [
             kSecValueData as String: Data(value.utf8),
@@ -237,6 +303,7 @@ internal class OpenWearablesHealthSdkKeychain {
         if status != errSecSuccess {
             NSLog("[OpenWearablesHealthSDK] Keychain save failed for \(key): \(status)")
         }
+        return status == errSecSuccess
     }
 
     private static func load(key: String) -> String? {

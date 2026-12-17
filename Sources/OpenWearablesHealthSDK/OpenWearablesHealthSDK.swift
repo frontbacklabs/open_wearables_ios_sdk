@@ -240,6 +240,7 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
     
     private func bumpSessionEpoch() {
         tokenRefreshLock.withLock { sessionEpoch += 1 }
+        stopStaleRefreshBackoff()
     }
 
     internal func currentSessionEpoch() -> Int {
@@ -347,6 +348,13 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
     
     // MARK: - Init
     
+    /// Cold-launch test seam without duplicate background task registrations.
+    internal init(refreshSession: URLSession) {
+        super.init()
+        host = OpenWearablesHealthSdkKeychain.getHost()
+        foregroundSession = refreshSession
+    }
+
     private override init() {
         super.init()
         // Fresh BGTask processes never see `configure` before the first refresh.
@@ -463,6 +471,7 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
                 OpenWearablesHealthSdkKeychain.saveApiKey(apiKey)
             }
         }
+        stopStaleRefreshBackoff()
         if apiKey != nil {
             logMessage("API key saved")
         }
@@ -579,6 +588,7 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
         tokenRefreshLock.withLock {
             OpenWearablesHealthSdkKeychain.updateTokens(accessToken: accessToken, refreshToken: refreshToken)
         }
+        stopStaleRefreshBackoff()
         logMessage("Tokens updated")
         retryOutboxIfPossible()
     }
@@ -2089,6 +2099,47 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
     
     // MARK: - Token Refresh
     
+    // 3 × 30 s + 1 s + 3 s = 94 s, inside the server's 120 s replay window.
+    private static let refreshTimeout: TimeInterval = 30
+    static let refreshBackoff: [TimeInterval] = [1, 3]
+    var refreshRetryDelays = OpenWearablesHealthSDK.refreshBackoff
+    var refreshNow: () -> Date = Date.init
+    var scheduleRefreshRetry: (TimeInterval, @escaping () -> Void) -> Void = { delay, retry in
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: retry)
+    }
+
+    private struct RefreshRun {
+        let request: URLRequest
+        let token: String
+        let user: String?
+        let epoch: Int
+        let assertion: RefreshAssertion
+        let started: Date
+    }
+
+    private var pendingRefreshRetry: RefreshRun?
+
+    private func canRetry(_ run: RefreshRun) -> Bool {
+        sessionEpoch == run.epoch && userId == run.user && refreshToken == run.token
+    }
+
+    // Wake waiting callers when credentials change during the delay. The scheduled
+    // block checks ownership under the same lock before it can start a request.
+    private func stopStaleRefreshBackoff() {
+        tokenRefreshLock.lock()
+        guard let run = pendingRefreshRetry, !canRetry(run) else {
+            tokenRefreshLock.unlock()
+            return
+        }
+        pendingRefreshRetry = nil
+        let callbacks = takeRefreshCallbacks()
+        tokenRefreshLock.unlock()
+        DispatchQueue.main.async {
+            for callback in callbacks { callback(.networkError) }
+            run.assertion.end()
+        }
+    }
+
     internal func attemptTokenRefresh(completion: @escaping (TokenRefreshResult) -> Void) {
         tokenRefreshLock.lock()
         
@@ -2106,7 +2157,8 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
         }
         let startingEpoch = sessionEpoch
         let startingUserId = userId
-        
+        let proof = OpenWearablesHealthSdkKeychain.refreshProof(for: refreshToken)
+
         isRefreshingToken = true
         tokenRefreshCallbacks.append(completion)
         tokenRefreshLock.unlock()
@@ -2114,6 +2166,14 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
         var req = buildRequest(url: url, credential: nil, requestId: UUID().uuidString)
         
         let assertion = RefreshAssertion(tasks: refreshBackgroundTasks)
+        if let key = proof.key {
+            req.setValue(key, forHTTPHeaderField: "Idempotency-Key")
+            if !proof.persisted {
+                logDiagnostic("Token refresh proof save failed, retaining in memory")
+            }
+        } else {
+            logDiagnostic("Token refresh proof generation failed, continuing without header")
+        }
         let body: [String: String] = ["refresh_token": refreshToken]
         guard let bodyData = try? JSONSerialization.data(withJSONObject: body) else {
             logMessage("Token refresh failed: serialization error")
@@ -2122,25 +2182,35 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
             return
         }
         req.httpBody = bodyData
-        
-        let task = foregroundSession.dataTask(with: req) { [weak self] data, response, error in
-            defer { assertion.end() }
-            guard let self = self else { return }
-            
-            if let error = error {
-                self.logMessage("Token refresh failed: \(error.localizedDescription)")
-                self.finishTokenRefresh(result: .networkError)
+        req.timeoutInterval = Self.refreshTimeout
+        sendRefresh(RefreshRun(request: req, token: refreshToken, user: startingUserId,
+                               epoch: startingEpoch, assertion: assertion, started: refreshNow()), attempt: 0)
+    }
+
+    private func sendRefresh(_ run: RefreshRun, attempt: Int) {
+        let task = foregroundSession.dataTask(with: run.request) { [weak self] data, response, error in
+            guard let self else {
+                run.assertion.end()
                 return
             }
-            
             let statusCode = (response as? HTTPURLResponse)?.statusCode ?? 0
-            
-            if (401...403).contains(statusCode) {
+            let rejected = (401...403).contains(statusCode)
+            if !rejected && (error != nil || (500...599).contains(statusCode)),
+               self.scheduleNextAttempt(run, attempt: attempt) {
+                return
+            }
+            defer { run.assertion.end() }
+            if rejected {
                 self.logMessage("Token refresh rejected: HTTP \(statusCode)")
                 self.finishTokenRefresh(result: .authFailure)
                 return
             }
-            
+            if let error {
+                self.logMessage("Token refresh failed: network error \((error as NSError).code)")
+                self.finishTokenRefresh(result: .networkError)
+                return
+            }
+
             guard let httpResponse = response as? HTTPURLResponse,
                   (200...299).contains(httpResponse.statusCode),
                   let data = data else {
@@ -2158,17 +2228,22 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
             
             let newRefreshToken = json["refresh_token"] as? String
             let skippedReason: String? = self.tokenRefreshLock.withLock {
-                guard self.sessionEpoch == startingEpoch, self.userId == startingUserId else {
+                guard self.sessionEpoch == run.epoch, self.userId == run.user else {
+                    OpenWearablesHealthSdkKeychain.clearRefreshProof(for: run.token)
                     return "session changed"
                 }
                 // An access-only update still leaves the spent refresh token in storage.
-                guard self.refreshToken == refreshToken else {
+                guard self.refreshToken == run.token else {
+                    OpenWearablesHealthSdkKeychain.clearRefreshProof(for: run.token)
                     return "refresh token replaced"
                 }
-                if (newRefreshToken ?? refreshToken) != refreshToken || self.accessToken != newAccessToken {
+                if (newRefreshToken ?? run.token) != run.token || self.accessToken != newAccessToken {
                     OpenWearablesHealthSdkKeychain.updateTokens(
-                        accessToken: newAccessToken, refreshToken: newRefreshToken
+                        accessToken: newAccessToken, refreshToken: newRefreshToken,
+                        completingRefresh: true
                     )
+                } else {
+                    OpenWearablesHealthSdkKeychain.clearRefreshProof()
                 }
                 return nil
             }
@@ -2180,14 +2255,62 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
             self.finishTokenRefresh(result: .success(accessToken: newAccessToken))
         }
         
+        // URLRequest limits inactivity. Cap elapsed time too if the server trickles data.
+        DispatchQueue.global().asyncAfter(deadline: .now() + Self.refreshTimeout) { [weak task] in
+            task?.cancel()
+        }
         task.resume()
     }
-    
-    private func finishTokenRefresh(result: TokenRefreshResult) {
+
+    private func scheduleNextAttempt(_ run: RefreshRun, attempt: Int) -> Bool {
+        guard refreshRetryDelays.indices.contains(attempt) else { return false }
+        let delay = refreshRetryDelays[attempt]
+        let scheduled = tokenRefreshLock.withLock {
+            guard canRetry(run), refreshNow().timeIntervalSince(run.started) + delay + Self.refreshTimeout < 120
+            else { return false }
+            pendingRefreshRetry = run
+            return true
+        }
+        guard scheduled else { return false }
+        scheduleRefreshRetry(delay) { [weak self] in
+            self?.resumeRefreshRetry(run, attempt: attempt + 1)
+        }
+        return true
+    }
+
+    private func resumeRefreshRetry(_ run: RefreshRun, attempt: Int) {
         tokenRefreshLock.lock()
+        guard pendingRefreshRetry?.assertion === run.assertion else {
+            tokenRefreshLock.unlock()
+            return
+        }
+        pendingRefreshRetry = nil
+        // Suspension can delay a scheduled block beyond the replay window.
+        guard canRetry(run), refreshNow().timeIntervalSince(run.started) + Self.refreshTimeout < 120 else {
+            tokenRefreshLock.unlock()
+            finishTokenRefresh(result: .networkError)
+            run.assertion.end()
+            return
+        }
+        if let key = run.request.value(forHTTPHeaderField: "Idempotency-Key") {
+            OpenWearablesHealthSdkKeychain.retrySavingRefreshProof(for: run.token, key: key)
+        }
+        // Keep credential replacement serialized with starting the next task.
+        sendRefresh(run, attempt: attempt)
+        tokenRefreshLock.unlock()
+    }
+
+    // Caller holds tokenRefreshLock. Deliver callbacks only after unlocking.
+    private func takeRefreshCallbacks() -> [(TokenRefreshResult) -> Void] {
         let callbacks = tokenRefreshCallbacks
         tokenRefreshCallbacks = []
         isRefreshingToken = false
+        return callbacks
+    }
+
+    private func finishTokenRefresh(result: TokenRefreshResult) {
+        tokenRefreshLock.lock()
+        let callbacks = takeRefreshCallbacks()
         tokenRefreshLock.unlock()
         
         for callback in callbacks {
