@@ -24,9 +24,10 @@ extension XCTestCase {
         let previousStateDirectory = sdk.stateDirectoryOverride
         let previousSession: URLSession? = sdk.foregroundSession
         let previousHost = sdk.host
+        let previousTasks = sdk.refreshBackgroundTasks
         let previousAuthErrorHandler = sdk.onAuthError
         let previousLogHandler = sdk.onLog
-        let previousCredentials = OpenWearablesHealthSdkKeychain.volatileStore
+        let previousBackend = OpenWearablesHealthSdkKeychain.backend
         let previousPersistedHost = OpenWearablesHealthSdkKeychain.getHost()
         let previousRefreshUrl = OpenWearablesHealthSdkKeychain.getCustomRefreshUrl()
         let previousRemoteSyncLoggingEnabled = OpenWearablesHealthSdkKeychain.getRemoteSyncLoggingEnabled()
@@ -40,12 +41,13 @@ extension XCTestCase {
 
         defer {
             StubURLProtocol.reset()
+            sdk.refreshBackgroundTasks = previousTasks
             sdk.onAuthError = previousAuthErrorHandler
             sdk.onLog = previousLogHandler
             sdk.foregroundSession = previousSession
             sdk.stateDirectoryOverride = previousStateDirectory
             sdk.host = previousHost
-            OpenWearablesHealthSdkKeychain.volatileStore = previousCredentials
+            OpenWearablesHealthSdkKeychain.backend = previousBackend
             OpenWearablesHealthSdkKeychain.saveHost(previousPersistedHost)
             OpenWearablesHealthSdkKeychain.saveCustomRefreshUrl(previousRefreshUrl)
             OpenWearablesHealthSdkKeychain.saveRemoteSyncLoggingEnabled(previousRemoteSyncLoggingEnabled)
@@ -56,7 +58,7 @@ extension XCTestCase {
         sdk.foregroundSession = URLSession(
             configuration: configuration, delegate: nil, delegateQueue: .main
         )
-        OpenWearablesHealthSdkKeychain.volatileStore = [:]
+        OpenWearablesHealthSdkKeychain.backend = FakeKeychain().backend
         OpenWearablesHealthSdkKeychain.saveCredentials(
             userId: userId, accessToken: accessToken, refreshToken: refreshToken
         )

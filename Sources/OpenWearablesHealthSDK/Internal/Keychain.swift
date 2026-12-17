@@ -1,9 +1,20 @@
 import Foundation
 import Security
 
+/// XCTest has no Keychain access group (errSecMissingEntitlement, -34018).
+/// Tests substitute an in-memory backend while exercising the real save logic.
+struct KeychainBackend {
+    var update = SecItemUpdate
+    var add = SecItemAdd
+    var copyMatching = SecItemCopyMatching
+    var delete = SecItemDelete
+}
+
 /// Secure storage for credentials using iOS Keychain
 internal class OpenWearablesHealthSdkKeychain {
     
+    static let credentialLock = NSLock()
+    static var backend = KeychainBackend()
     private static let service = "com.openwearables.healthsdk.tokens"
     private static let defaults = UserDefaults(suiteName: "com.openwearables.healthsdk.config") ?? .standard
     
@@ -45,11 +56,11 @@ internal class OpenWearablesHealthSdkKeychain {
     
     static func saveCredentials(userId: String, accessToken: String? = nil, refreshToken: String? = nil) {
         save(key: userIdKey, value: userId)
-        if let accessToken = accessToken {
-            save(key: accessTokenKey, value: accessToken)
-        }
         if let refreshToken = refreshToken {
             save(key: refreshTokenKey, value: refreshToken)
+        }
+        if let accessToken = accessToken {
+            save(key: accessTokenKey, value: accessToken)
         }
     }
     
@@ -70,10 +81,11 @@ internal class OpenWearablesHealthSdkKeychain {
     // MARK: - Update Tokens (after refresh)
     
     static func updateTokens(accessToken: String, refreshToken: String?) {
-        save(key: accessTokenKey, value: accessToken)
+        // A stale access token can be refreshed. A spent refresh token cannot.
         if let refreshToken = refreshToken {
             save(key: refreshTokenKey, value: refreshToken)
         }
+        save(key: accessTokenKey, value: accessToken)
     }
     
     static func hasSession() -> Bool {
@@ -185,10 +197,13 @@ internal class OpenWearablesHealthSdkKeychain {
     // MARK: - Clear
     
     static func clearAll() {
-        delete(key: accessTokenKey)
-        delete(key: refreshTokenKey)
-        delete(key: userIdKey)
-        delete(key: apiKeyKey)
+        credentialLock.withLock {
+            delete(key: accessTokenKey)
+            delete(key: refreshTokenKey)
+            delete(key: userIdKey)
+            delete(key: apiKeyKey)
+        }
+        // UserDefaults may synchronously notify observers that call back into the SDK.
         defaults.removeObject(forKey: hostKey)
         defaults.removeObject(forKey: customSyncUrlKey)
         defaults.removeObject(forKey: customRefreshUrlKey)
@@ -198,91 +213,43 @@ internal class OpenWearablesHealthSdkKeychain {
         defaults.synchronize()
     }
     
-    // MARK: - Test Seam
-    
-    /// Replaces Keychain-backed storage with an in-memory store. Production leaves this
-    /// nil.
-    ///
-    /// An XCTest bundle runs inside `xctest`, which belongs to no keychain access group,
-    /// so every `SecItemAdd` there fails with `errSecMissingEntitlement` (-34018) and no
-    /// credential can be read back. Tests that need a signed-in SDK install a store here;
-    /// it also keeps a test run from touching the credentials on the real device.
-    internal static var volatileStore: [String: String]?
-    
-    private static let volatileStoreLock = NSLock()
-    
     // MARK: - Private Keychain Operations
-    
-    private static func save(key: String, value: String) {
-        volatileStoreLock.lock()
-        if volatileStore != nil {
-            volatileStore?[key] = value
-            volatileStoreLock.unlock()
-            return
-        }
-        volatileStoreLock.unlock()
-        
-        guard let data = value.data(using: .utf8) else { return }
-        
-        delete(key: key)
-        
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: key,
-            kSecValueData as String: data,
-            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-        ]
-        
-        let status = SecItemAdd(query as CFDictionary, nil)
-        if status != errSecSuccess {
-            NSLog("[OpenWearablesHealthSDK] Keychain save failed for \(key): \(status)")
-        }
-    }
-    
-    private static func load(key: String) -> String? {
-        volatileStoreLock.lock()
-        if let volatileStore = volatileStore {
-            volatileStoreLock.unlock()
-            return volatileStore[key]
-        }
-        volatileStoreLock.unlock()
-        
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: key,
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne
-        ]
-        
-        var result: AnyObject?
-        let status = SecItemCopyMatching(query as CFDictionary, &result)
-        
-        guard status == errSecSuccess,
-              let data = result as? Data,
-              let string = String(data: data, encoding: .utf8) else {
-            return nil
-        }
-        
-        return string
-    }
-    
-    private static func delete(key: String) {
-        volatileStoreLock.lock()
-        if volatileStore != nil {
-            volatileStore?[key] = nil
-            volatileStoreLock.unlock()
-            return
-        }
-        volatileStoreLock.unlock()
-        
-        let query: [String: Any] = [
+
+    private static func query(for key: String) -> [String: Any] {
+        [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: key
         ]
-        
-        SecItemDelete(query as CFDictionary)
+    }
+
+    private static func save(key: String, value: String) {
+        let item = query(for: key)
+        let attributes: [String: Any] = [
+            kSecValueData as String: Data(value.utf8),
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        ]
+        var status = backend.update(item as CFDictionary, attributes as CFDictionary)
+        if status == errSecItemNotFound {
+            let newItem = item.merging(attributes) { _, new in new }
+            status = backend.add(newItem as CFDictionary, nil)
+        }
+        if status != errSecSuccess {
+            NSLog("[OpenWearablesHealthSDK] Keychain save failed for \(key): \(status)")
+        }
+    }
+
+    private static func load(key: String) -> String? {
+        var item = query(for: key)
+        item[kSecReturnData as String] = true
+        item[kSecMatchLimit as String] = kSecMatchLimitOne
+        var result: AnyObject?
+        guard backend.copyMatching(item as CFDictionary, &result) == errSecSuccess,
+              let data = result as? Data else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    private static func delete(key: String) {
+        _ = backend.delete(query(for: key) as CFDictionary)
     }
 }
