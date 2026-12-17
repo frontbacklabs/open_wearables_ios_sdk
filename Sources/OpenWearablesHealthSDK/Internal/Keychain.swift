@@ -135,6 +135,13 @@ internal class OpenWearablesHealthSdkKeychain {
         return (key, persisted)
     }
 
+    static func retrySavingRefreshProof(for token: String, key: String) {
+        guard let record = unsavedProof, record == proofPrefix(for: token) + key else { return }
+        if save(key: proofKey, value: record) {
+            unsavedProof = nil
+        }
+    }
+
     static func clearRefreshProof(for token: String? = nil) {
         if let token {
             guard let record = unsavedProof ?? load(key: proofKey),

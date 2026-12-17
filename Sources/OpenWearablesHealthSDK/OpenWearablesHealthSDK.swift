@@ -2292,6 +2292,9 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
             run.assertion.end()
             return
         }
+        if let key = run.request.value(forHTTPHeaderField: "Idempotency-Key") {
+            OpenWearablesHealthSdkKeychain.retrySavingRefreshProof(for: run.token, key: key)
+        }
         // Keep credential replacement serialized with starting the next task.
         sendRefresh(run, attempt: attempt)
         tokenRefreshLock.unlock()

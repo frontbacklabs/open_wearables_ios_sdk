@@ -200,6 +200,33 @@ final class RefreshProofTests: XCTestCase {
         }
     }
 
+    func testRetryPersistsOriginalProofWhenKeychainRecoversDuringBackoff() {
+        withRetries { sdk, clock in
+            let fake = FakeKeychain()
+            Store.backend = fake.backend
+            Store.saveCredentials(userId: "fake-user", accessToken: "fake-access", refreshToken: "fake-parent")
+            fake.updateError = errSecInteractionNotAllowed
+            StubURLProtocol.install { request in
+                if StubURLProtocol.requests.count == 1 { return .status(503) }
+                guard let key = request.proof else { return .status(400) }
+                XCTAssertTrue(key == StubURLProtocol.requests.first?.proof)
+                XCTAssertTrue(self.stored == self.prefix("fake-parent") + key)
+                return .status(200, #"{"access_token":"fake-next","refresh_token":"fake-child"}"#)
+            }
+            var succeeded = false
+            sdk.attemptTokenRefresh {
+                if case .success = $0 { succeeded = true }
+            }
+            XCTAssertTrue(waitUntil { clock.pending != nil })
+            XCTAssertTrue(stored == nil)
+            fake.updateError = nil
+            clock.advance()
+            XCTAssertTrue(waitUntil { succeeded })
+            XCTAssertEqual(sdk.refreshToken, "fake-child")
+            XCTAssertTrue(stored == nil)
+        }
+    }
+
     func testLateBackoffWakeLeavesProofForLaterTrigger() {
         withRetries { sdk, clock in
             StubURLProtocol.install { _ in .status(500) }
