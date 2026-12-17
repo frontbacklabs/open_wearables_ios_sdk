@@ -94,6 +94,14 @@ sdk.stopBackgroundSync()
 sdk.signOut()
 ```
 
+### Token refresh
+
+Before posting a refresh, the SDK saves a random `Idempotency-Key` in the
+Keychain alongside a SHA-256 fingerprint of the refresh token. Retries reuse
+it across launches so supporting servers can recover a lost response within
+120 seconds. Older servers ignore the header. The SDK discards the key after
+saving the response, replacing the token or signing out. Never log the header.
+
 ## AppDelegate Setup
 
 Only needed when upgrading from a version before 0.14, so outbox items left on disk

@@ -48,7 +48,12 @@ helper, or partial coverage is not an equivalent implementation.
    [Keychain.swift](Sources/OpenWearablesHealthSDK/Internal/Keychain.swift),
    keep `save` atomic per item (update, add only if missing) and write refresh
    before access. Deleting first or losing the response to suspension can
-   strand the client with a spent token or no token. Keep
+   strand the client with a spent token or no token. Preserve the fork's
+   `attemptTokenRefresh` and Keychain `refreshProof(for:)` pairing. Persist the
+   SHA-256-bound Idempotency-Key before sending, reuse it across retries and
+   launches, and clear it after durable rotation or session replacement.
+   Dropping the header prevents recovery of a lost response on supporting
+   servers. Never log its value. Regression in `RefreshProofTests`. Keep
    `TokenRefreshResult.success(accessToken:)` wired through
    [Outbox.swift](Sources/OpenWearablesHealthSDK/Internal/Outbox.swift) and
    [URLSessionDelegate.swift](Sources/OpenWearablesHealthSDK/Internal/URLSessionDelegate.swift).

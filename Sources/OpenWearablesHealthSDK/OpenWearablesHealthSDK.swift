@@ -347,6 +347,13 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
     
     // MARK: - Init
     
+    /// Cold-launch test seam without duplicate background task registrations.
+    internal init(refreshSession: URLSession) {
+        super.init()
+        host = OpenWearablesHealthSdkKeychain.getHost()
+        foregroundSession = refreshSession
+    }
+
     private override init() {
         super.init()
         // Fresh BGTask processes never see `configure` before the first refresh.
@@ -2106,7 +2113,8 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
         }
         let startingEpoch = sessionEpoch
         let startingUserId = userId
-        
+        let proof = OpenWearablesHealthSdkKeychain.refreshProof(for: refreshToken)
+
         isRefreshingToken = true
         tokenRefreshCallbacks.append(completion)
         tokenRefreshLock.unlock()
@@ -2114,6 +2122,14 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
         var req = buildRequest(url: url, credential: nil, requestId: UUID().uuidString)
         
         let assertion = RefreshAssertion(tasks: refreshBackgroundTasks)
+        if let key = proof.key {
+            req.setValue(key, forHTTPHeaderField: "Idempotency-Key")
+            if !proof.persisted {
+                logDiagnostic("Token refresh proof save failed, retaining in memory")
+            }
+        } else {
+            logDiagnostic("Token refresh proof generation failed, continuing without header")
+        }
         let body: [String: String] = ["refresh_token": refreshToken]
         guard let bodyData = try? JSONSerialization.data(withJSONObject: body) else {
             logMessage("Token refresh failed: serialization error")
@@ -2128,7 +2144,7 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
             guard let self = self else { return }
             
             if let error = error {
-                self.logMessage("Token refresh failed: \(error.localizedDescription)")
+                self.logMessage("Token refresh failed: network error \((error as NSError).code)")
                 self.finishTokenRefresh(result: .networkError)
                 return
             }
@@ -2159,16 +2175,21 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
             let newRefreshToken = json["refresh_token"] as? String
             let skippedReason: String? = self.tokenRefreshLock.withLock {
                 guard self.sessionEpoch == startingEpoch, self.userId == startingUserId else {
+                    OpenWearablesHealthSdkKeychain.clearRefreshProof(for: refreshToken)
                     return "session changed"
                 }
                 // An access-only update still leaves the spent refresh token in storage.
                 guard self.refreshToken == refreshToken else {
+                    OpenWearablesHealthSdkKeychain.clearRefreshProof(for: refreshToken)
                     return "refresh token replaced"
                 }
                 if (newRefreshToken ?? refreshToken) != refreshToken || self.accessToken != newAccessToken {
                     OpenWearablesHealthSdkKeychain.updateTokens(
-                        accessToken: newAccessToken, refreshToken: newRefreshToken
+                        accessToken: newAccessToken, refreshToken: newRefreshToken,
+                        completingRefresh: true
                     )
+                } else {
+                    OpenWearablesHealthSdkKeychain.clearRefreshProof()
                 }
                 return nil
             }
