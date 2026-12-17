@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.17.0+fbl.5
+
+* **Reuse a persisted Idempotency-Key on token refresh** (Front Back Labs fork, FRO-7572). Retries for the same refresh token reuse the key across app launches so supporting servers can return the rotated credentials if the original response was lost.
+
 * **Keep rotated refresh tokens during background sync** (Front Back Labs fork, FRO-7502). A short iOS background task protects refresh through credential storage and callback delivery. Keychain saves update each item in place and store the refresh token first. A same-session access-token change now preserves the rotation when the spent refresh token is still current. A newly minted pair takes precedence. After a timeout the original refresh token remains available for a retry within the server grace window. Candidate for upstreaming.
 
 * **A finished type completes at the anchor its head stream drained at** (Front Back Labs fork): during the initial full export, completing a type walked an anchored query to "now" and persisted that position. The walk only discarded samples; it never uploaded them. A reading inserted after the type's final head-stream fetch but before completion was walked past without being uploaded, and because the persisted anchor already covered it, no later incremental sync ever fetched it - the reading was permanently missing from the backend (FRO-6571). Completion now persists the drained head-stream anchor, which covers exactly the samples already uploaded, so an arrival after the drain stays ahead of the anchor and goes out in the next round's incremental flush. The capture walk remains only as a fallback for a type whose head query errored. Regression: `FullExportResendTests` (`testArrivalDuringFinalUploadStillReachesServer`). Candidate for upstreaming.
