@@ -78,7 +78,11 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
     
     // Token refresh state
     private var isRefreshingToken = false
-    private let tokenRefreshLock = NSLock()
+    internal var refreshBackgroundTasks = RefreshBackgroundTasks()
+
+    // Serializes the refresh snapshot, session epoch and all credential mutations.
+    // Never invoke host callbacks, perform sync cleanup or take syncLock under this lock.
+    private let tokenRefreshLock = OpenWearablesHealthSdkKeychain.credentialLock
     private var tokenRefreshCallbacks: [(TokenRefreshResult) -> Void] = []
     
     // MARK: - Auth Helpers
@@ -234,16 +238,12 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
     /// or `fullDone` for a user who has already left.
     private var sessionEpoch: Int = 0
     
-    internal func bumpSessionEpoch() {
-        syncLock.lock()
-        sessionEpoch += 1
-        syncLock.unlock()
+    private func bumpSessionEpoch() {
+        tokenRefreshLock.withLock { sessionEpoch += 1 }
     }
-    
+
     internal func currentSessionEpoch() -> Int {
-        syncLock.lock()
-        defer { syncLock.unlock() }
-        return sessionEpoch
+        tokenRefreshLock.withLock { sessionEpoch }
     }
     
     // Outbox retry state
@@ -452,13 +452,21 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
         resetAllAnchors()
         clearOutbox()
         
-        OpenWearablesHealthSdkKeychain.saveCredentials(userId: userId, accessToken: accessToken, refreshToken: refreshToken)
-        
-        if let apiKey = apiKey {
-            OpenWearablesHealthSdkKeychain.saveApiKey(apiKey)
+        tokenRefreshLock.withLock {
+            // Also fence requests started during cleanup, while the old user was
+            // still needed to locate their anchors (even on same-user sign-in).
+            sessionEpoch += 1
+            OpenWearablesHealthSdkKeychain.saveCredentials(
+                userId: userId, accessToken: accessToken, refreshToken: refreshToken
+            )
+            if let apiKey {
+                OpenWearablesHealthSdkKeychain.saveApiKey(apiKey)
+            }
+        }
+        if apiKey != nil {
             logMessage("API key saved")
         }
-        
+
         let authMode = hasTokens ? "token" : "apiKey"
         logMessage("Signed in: userId=\(userId), mode=\(authMode)")
     }
@@ -568,7 +576,9 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
     
     /// Update tokens (e.g., after external token refresh).
     public func updateTokens(accessToken: String, refreshToken: String?) {
-        OpenWearablesHealthSdkKeychain.updateTokens(accessToken: accessToken, refreshToken: refreshToken)
+        tokenRefreshLock.withLock {
+            OpenWearablesHealthSdkKeychain.updateTokens(accessToken: accessToken, refreshToken: refreshToken)
+        }
         logMessage("Tokens updated")
         retryOutboxIfPossible()
     }
@@ -2094,9 +2104,8 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
             completion(.authFailure)
             return
         }
-        let startingEpoch = currentSessionEpoch()
+        let startingEpoch = sessionEpoch
         let startingUserId = userId
-        let startingAccessToken = accessToken
         
         isRefreshingToken = true
         tokenRefreshCallbacks.append(completion)
@@ -2104,15 +2113,18 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
         
         var req = buildRequest(url: url, credential: nil, requestId: UUID().uuidString)
         
+        let assertion = RefreshAssertion(tasks: refreshBackgroundTasks)
         let body: [String: String] = ["refresh_token": refreshToken]
         guard let bodyData = try? JSONSerialization.data(withJSONObject: body) else {
             logMessage("Token refresh failed: serialization error")
             finishTokenRefresh(result: .networkError)
+            assertion.end()
             return
         }
         req.httpBody = bodyData
         
         let task = foregroundSession.dataTask(with: req) { [weak self] data, response, error in
+            defer { assertion.end() }
             guard let self = self else { return }
             
             if let error = error {
@@ -2145,17 +2157,25 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
             }
             
             let newRefreshToken = json["refresh_token"] as? String
-            if self.currentSessionEpoch() == startingEpoch,
-               self.userId == startingUserId,
-               self.accessToken == startingAccessToken,
-               self.refreshToken == refreshToken {
-                OpenWearablesHealthSdkKeychain.updateTokens(accessToken: newAccessToken, refreshToken: newRefreshToken)
-            } else {
-                // signOut() can start while a proactive disconnect refresh is in flight.
-                // The token is still returned for that final disconnect request, but it
-                // must not resurrect credentials in the Keychain after local sign-out.
-                self.logMessage("Token refresh completed after session change - not persisting tokens")
+            let skippedReason: String? = self.tokenRefreshLock.withLock {
+                guard self.sessionEpoch == startingEpoch, self.userId == startingUserId else {
+                    return "session changed"
+                }
+                // An access-only update still leaves the spent refresh token in storage.
+                guard self.refreshToken == refreshToken else {
+                    return "refresh token replaced"
+                }
+                if (newRefreshToken ?? refreshToken) != refreshToken || self.accessToken != newAccessToken {
+                    OpenWearablesHealthSdkKeychain.updateTokens(
+                        accessToken: newAccessToken, refreshToken: newRefreshToken
+                    )
+                }
+                return nil
             }
+            if let skippedReason {
+                self.logMessage("Token refresh skipped persistence: \(skippedReason)")
+            }
+            // The final disconnect may still need this access token after sign-out.
             self.logMessage("Token refresh: HTTP \(statusCode)")
             self.finishTokenRefresh(result: .success(accessToken: newAccessToken))
         }

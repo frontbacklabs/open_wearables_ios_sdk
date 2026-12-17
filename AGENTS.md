@@ -38,14 +38,24 @@ helper, or partial coverage is not an equivalent implementation.
    sending the rejected credential; honor replacement credentials installed
    before or synchronously by the callback only within the same session. In
    [OpenWearablesHealthSDK.swift](Sources/OpenWearablesHealthSDK/OpenWearablesHealthSDK.swift),
-   `attemptTokenRefresh` must guard token persistence by session epoch, user,
-   and the starting access/refresh token pair. Keep
+   `attemptTokenRefresh` must persist a rotation only when the epoch and user
+   still match and the Keychain refresh token still equals the spent one.
+   Compare and write under `tokenRefreshLock`, shared with sign-in, sign-out
+   and host token updates. An access-only change still needs the rotated pair.
+   A replacement refresh token starts a new chain and must win. Hold the
+   `ow_token_refresh` background task through persistence and callbacks.
+   Expiration releases the assertion and lets the request finish. In
+   [Keychain.swift](Sources/OpenWearablesHealthSDK/Internal/Keychain.swift),
+   keep `save` atomic per item (update, add only if missing) and write refresh
+   before access. Deleting first or losing the response to suspension can
+   strand the client with a spent token or no token. Keep
    `TokenRefreshResult.success(accessToken:)` wired through
    [Outbox.swift](Sources/OpenWearablesHealthSDK/Internal/Outbox.swift) and
    [URLSessionDelegate.swift](Sources/OpenWearablesHealthSDK/Internal/URLSessionDelegate.swift).
    Upstream alone waits for the first 401 and lacks the fork protections against
    stale refresh results or rejections after credential replacement.
-   Regression: `ProactiveTokenRefreshTests` and the request-specific suites below.
+   Regression: `ProactiveTokenRefreshTests`, `TokenRotationTests`,
+   `KeychainBackendTests` and the request-specific suites below.
    Candidate for upstreaming.
 2. **Bounded, best-effort sign-out disconnect.** In
    [OpenWearablesHealthSDK.swift](Sources/OpenWearablesHealthSDK/OpenWearablesHealthSDK.swift),
