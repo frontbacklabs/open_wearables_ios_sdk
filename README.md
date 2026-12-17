@@ -99,7 +99,9 @@ sdk.signOut()
 Before posting a refresh, the SDK saves a random `Idempotency-Key` in the
 Keychain alongside a SHA-256 fingerprint of the refresh token. Retries reuse
 it across launches so supporting servers can recover a lost response within
-120 seconds. Older servers ignore the header. The SDK discards the key after
+120 seconds. A refresh has a 30-second timeout. On a transport error or
+5xx, the SDK retries after 1 second and then 3 seconds if the session and
+refresh token still match. Older servers ignore the header. The SDK discards the key after
 saving the response, replacing the token or signing out. Never log the header.
 
 ## AppDelegate Setup

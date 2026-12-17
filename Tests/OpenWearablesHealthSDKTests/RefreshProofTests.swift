@@ -1,3 +1,4 @@
+import UIKit
 import CryptoKit
 import Security
 import XCTest
@@ -57,6 +58,162 @@ final class RefreshProofTests: XCTestCase {
         sdk.attemptTokenRefresh { result = $0 }
         XCTAssertTrue(waitUntil { result != nil })
         return result ?? .networkError
+    }
+
+    private final class RetryClock {
+        var now = Date()
+        var delays: [TimeInterval] = []
+        var pending: (() -> Void)?
+
+        func advance() {
+            let retry = pending
+            pending = nil
+            retry?()
+        }
+    }
+
+    private func withRetries(_ body: (OpenWearablesHealthSDK, RetryClock) -> Void) {
+        withIsolatedSDK(refreshToken: "fake-parent", refreshRetryDelays: OpenWearablesHealthSDK.refreshBackoff) { sdk, _ in
+            let clock = RetryClock()
+            sdk.refreshNow = { clock.now }
+            sdk.scheduleRefreshRetry = { delay, retry in
+                clock.delays.append(delay)
+                clock.now.addTimeInterval(delay)
+                clock.pending = retry
+            }
+            body(sdk, clock)
+        }
+    }
+
+    func testTimeoutAnd5xxReplayWithinOneAssertionAndCompleteEachCallerOnce() {
+        for failure in [StubURLProtocol.Reply.failure(URLError(.timedOut)), .status(503)] {
+            withRetries { sdk, clock in
+                var begins = 0
+                var ends = 0
+                sdk.refreshBackgroundTasks = RefreshBackgroundTasks(begin: { _ in
+                    begins += 1
+                    return UIBackgroundTaskIdentifier(rawValue: 42)
+                }, end: { _ in ends += 1 })
+                let server = RotationServer()
+                StubURLProtocol.install { request in
+                    XCTAssertEqual(request.timeoutInterval, 30)
+                    let response = server.handle(request)
+                    XCTAssertEqual(response.status, 200)
+                    return StubURLProtocol.requests.count == 1 ? failure : response
+                }
+                var completions = [0, 0]
+                for caller in completions.indices {
+                    sdk.attemptTokenRefresh { result in
+                        completions[caller] += 1
+                        XCTAssertEqual(ends, 0)
+                        guard case .success(let access) = result else { return XCTFail("Expected replay") }
+                        XCTAssertEqual(access, "fake-fresh")
+                    }
+                    if caller == 0 {
+                        XCTAssertTrue(waitUntil { clock.pending != nil })
+                    }
+                }
+                XCTAssertEqual(completions, [0, 0])
+                XCTAssertEqual(clock.delays, [1])
+                XCTAssertEqual(ends, 0)
+                server.now = 31
+                clock.advance()
+                XCTAssertTrue(waitUntil { ends == 1 })
+                XCTAssertEqual(begins, 1)
+                XCTAssertEqual(completions, [1, 1])
+                XCTAssertEqual(StubURLProtocol.requests.count, 2)
+                XCTAssertEqual(Set(StubURLProtocol.requests.compactMap(\.proof)).count, 1)
+                XCTAssertEqual(sdk.refreshToken, "fake-child")
+                XCTAssertEqual(sdk.accessToken, "fake-fresh")
+                XCTAssertTrue(stored == nil)
+            }
+        }
+    }
+
+    func testLegacyServerRetriesOnlyTransientFailuresAndKeepsProofAfterLimit() {
+        withRetries { sdk, clock in
+            StubURLProtocol.install { _ in
+                StubURLProtocol.requests.count == 1 ? .failure(URLError(.networkConnectionLost)) : .status(502)
+            }
+            var failures = 0
+            sdk.attemptTokenRefresh {
+                if case .networkError = $0 { failures += 1 }
+            }
+            for _ in 0..<2 {
+                XCTAssertTrue(waitUntil { clock.pending != nil })
+                clock.now.addTimeInterval(30)
+                clock.advance()
+            }
+            XCTAssertTrue(waitUntil { failures == 1 })
+            XCTAssertEqual(clock.delays, [1, 3])
+            XCTAssertEqual(StubURLProtocol.requests.count, 3)
+            XCTAssertNotNil(stored)
+            StubURLProtocol.install { request in
+                XCTAssertTrue(self.stored == self.prefix("fake-parent") + (request.proof ?? ""))
+                return .status(200, #"{"access_token":"fake-new"}"#)
+            }
+            refresh(sdk)
+            XCTAssertEqual(sdk.accessToken, "fake-new")
+            XCTAssertTrue(stored == nil)
+        }
+    }
+
+    func testNoRetryForRejectionOrInvalidResponse() {
+        for status in [401, 402, 403, 200] {
+            withRetries { sdk, clock in
+                StubURLProtocol.install { _ in .status(status) }
+                switch (status, refresh(sdk)) {
+                case (200, .networkError), (401...403, .authFailure): break
+                default: XCTFail("Unexpected refresh result")
+                }
+                XCTAssertTrue(clock.delays.isEmpty)
+                XCTAssertEqual(StubURLProtocol.requests.count, 1)
+            }
+        }
+    }
+
+    func testCredentialChangesDuringBackoffStopRetriesImmediately() {
+        for change in ["signOut", "mint", "sameUserSignIn"] {
+            withRetries { sdk, clock in
+                StubURLProtocol.install { $0.httpMethod == "DELETE" ? .status(204) : .status(503) }
+                var failures = 0
+                sdk.attemptTokenRefresh {
+                    if case .networkError = $0 { failures += 1 }
+                }
+                XCTAssertTrue(waitUntil { clock.pending != nil })
+                switch change {
+                case "signOut":
+                    sdk.signOut()
+                    XCTAssertTrue(waitUntil { StubURLProtocol.requests.contains { $0.httpMethod == "DELETE" } })
+                case "mint":
+                    sdk.updateTokens(accessToken: "fake-mint", refreshToken: "fake-new")
+                default:
+                    sdk.signIn(userId: "test-user", accessToken: "fake-mint", refreshToken: "fake-parent", apiKey: nil)
+                }
+                XCTAssertTrue(waitUntil { failures == 1 })
+                clock.advance()
+                XCTAssertEqual(StubURLProtocol.requests(matching: "/token/refresh").count, 1)
+                XCTAssertTrue(clock.delays == [1])
+                XCTAssertEqual(sdk.accessToken, change == "signOut" ? nil : "fake-mint")
+                XCTAssertTrue(stored == nil)
+            }
+        }
+    }
+
+    func testLateBackoffWakeLeavesProofForLaterTrigger() {
+        withRetries { sdk, clock in
+            StubURLProtocol.install { _ in .status(500) }
+            var finished = false
+            sdk.attemptTokenRefresh {
+                if case .networkError = $0 { finished = true }
+            }
+            XCTAssertTrue(waitUntil { clock.pending != nil })
+            clock.now.addTimeInterval(120)
+            clock.advance()
+            XCTAssertTrue(finished)
+            XCTAssertEqual(StubURLProtocol.requests.count, 1)
+            XCTAssertNotNil(stored)
+        }
     }
 
     private func exerciseReplay(relaunch: Bool = false, expired: Bool = false, wrongKey: Bool = false) {

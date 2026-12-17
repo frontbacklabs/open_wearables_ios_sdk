@@ -53,7 +53,10 @@ helper, or partial coverage is not an equivalent implementation.
    SHA-256-bound Idempotency-Key before sending, reuse it across retries and
    launches, and clear it after durable rotation or session replacement.
    Dropping the header prevents recovery of a lost response on supporting
-   servers. Never log its value. Regression in `RefreshProofTests`. Keep
+   servers. Keep the refresh-only 30 s timeout and two retries (1 s then 3 s)
+   for transport errors and 5xx within one assertion. Recheck session and
+   token before replaying the same request. The shared 120 s timeout can
+   exhaust the server replay window. Never log the header value. Regression in `RefreshProofTests`. Keep
    `TokenRefreshResult.success(accessToken:)` wired through
    [Outbox.swift](Sources/OpenWearablesHealthSDK/Internal/Outbox.swift) and
    [URLSessionDelegate.swift](Sources/OpenWearablesHealthSDK/Internal/URLSessionDelegate.swift).
