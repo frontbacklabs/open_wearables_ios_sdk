@@ -4,7 +4,7 @@ This iOS HealthKit SDK is the `frontbacklabs/open_wearables_ios_sdk` fork of
 `the-momentum/open_wearables_ios_sdk`; both default to `master`. The Ren iOS app
 (`ren-swift`) consumes it through SwiftPM and pins by commit revision, never
 `exactVersion`: SwiftPM ignores SemVer build metadata when matching versions.
-Fork releases are tagged `X+fbl.N` (currently `0.17.0+fbl.3`), with release notes
+Fork releases are tagged `X+fbl.N` (currently `0.17.0+fbl.5`), with release notes
 in [CHANGELOG.md](CHANGELOG.md). Follow the [upstream sync procedure](docs/upstream-sync.md)
 when merging from upstream.
 
