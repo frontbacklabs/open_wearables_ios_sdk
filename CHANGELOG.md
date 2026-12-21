@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+* **Women's health types** (#16): authorize and sync the remaining HealthKit reproductive types that were missing from `HealthDataType` — `basalBodyTemperature` as a quantity sample, plus `intermenstrualBleeding`, `infrequentMenstrualCycles`, `irregularMenstrualCycles`, `persistentIntermenstrualBleeding`, `prolongedMenstrualPeriods`, `progesteroneTestResult`, `contraceptive`, `pregnancy`, `pregnancyTestResult`, `lactation`, `bleedingDuringPregnancy`, `bleedingAfterPregnancy`, `menopausalState`, and `bleedingAfterMenopause` as category samples. They ride in `records[]` with the existing record shape (`type` is the HealthKit identifier, `value` is the category enum or °C). The four types that were already exported (`menstrualFlow`, `cervicalMucusQuality`, `ovulationTestResult`, `sexualActivity`) are unchanged. Cycle-deviation types are iOS 16+ and the pregnancy bleeding types iOS 18+. `menopausalState` and `bleedingAfterMenopause` are iOS 27+ and compiled only with the iOS 27 SDK (Xcode 27), so the package still builds with older Xcode versions; there, and on devices below iOS 27, they are skipped during authorization and sync. The backend does not map the category identifiers yet, so they will be accepted on `/sync` and skipped at import until that lands.
+
 ## 0.17.0+fbl.5
 
 * **Reuse a persisted Idempotency-Key on token refresh** (Front Back Labs fork, FRO-7572). Retries for the same refresh token reuse the key across app launches so supporting servers can return the rotated credentials if the original response was lost.
