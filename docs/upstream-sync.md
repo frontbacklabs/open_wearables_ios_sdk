@@ -49,7 +49,7 @@ and flag the relevant files, symbols, and decision on the run issue.
 If the merge changes a divergence, update `AGENTS.md` in the same PR. When the
 upstream ref has an equivalent implementation, take it and delete the obsolete
 rule rather than carrying both. Before opening the PR, confirm the branch
-contains the two-parent merge commit and all three fork-only files.
+contains the two-parent merge commit, `AGENTS.md`, and `docs/upstream-sync.md`.
 
 ### First scheduled sync under this procedure
 

@@ -171,16 +171,12 @@ helper, or partial coverage is not an equivalent implementation.
    parseable base of at least `0.17.0` and the fork suffix; `ren-swift` must
    keep its revision pin rather than relying on that suffix in SwiftPM version
    matching.
-10. **Preserve fork-only files and the Paperclip hook.** [AGENTS.md](AGENTS.md),
-    [docs/upstream-sync.md](docs/upstream-sync.md), and
-    [.github/workflows/paperclip-merge-hook.yml](.github/workflows/paperclip-merge-hook.yml)
-    are fork-only files and must survive upstream merges. Keep the workflow's
-    `merged`, `resolve_pr`, and `pr_ready` jobs: signed merge, readiness, and
-    terminal-close notifications; filtering out pending Devin Review statuses;
-    and debouncing and rechecking the PR/head and configured CI. The hook
-    currently has no CI workflows configured (`CI_WORKFLOWS_JSON: '[]'`).
-    Dropping it breaks Paperclip handoffs; dropping the docs removes the
-    guardrails used by the sync routine.
+10. **Preserve the fork-only sync instructions.** Keep [AGENTS.md](AGENTS.md)
+    and [docs/upstream-sync.md](docs/upstream-sync.md) through upstream merges
+    so the sync routine retains its guardrails. Paperclip receives merge and
+    PR readiness events from the organization webhook relay defined in
+    `frontbacklabs/ren-infra` (`merge_hook_relay.tf`). Restoring the old
+    workflow on `master` would disable the relay for this repo.
 
 Already in upstream; no separate rule is needed for the custom
 `tokenRefreshURL`, persisted host on cold launch, reactive
