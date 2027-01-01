@@ -11,7 +11,7 @@ extension OpenWearablesHealthSDK {
 
     internal static let deletionIndexRetentionDays = 365
     internal static let deletionIndexWindowDays = 7
-    /// Above this many pending deletions of a type, days are ordered by a sample of them and all days are checked.
+    /// Above this many pending deletions of a type, check all days without individual Bloom lookups.
     internal static let deletionMatchLimit = 2000
 
     /// Food and water stay out: their items keep their own ids on the server and are removed by id.
@@ -76,7 +76,7 @@ extension OpenWearablesHealthSDK {
 
     // MARK: - Maintenance after a sync
 
-    private final class MaintenanceRun {
+    internal final class MaintenanceRun {
         let store: DeletionIndexStore
         let types: [HKSampleType]
         let endpoint: URL
@@ -111,8 +111,13 @@ extension OpenWearablesHealthSDK {
         return min(remaining - 10, 15)
     }
 
+    /// Inner loops must be interruptible without a synchronous UIKit hop per ID.
+    private func canContinueMaintenance(_ run: MaintenanceRun) -> Bool {
+        Date() < run.deadline && !observerPassRequested && !isSyncCancelled(generation: run.generation)
+    }
+
     private func hasMaintenanceTime(_ run: MaintenanceRun) -> Bool {
-        if isSyncCancelled(generation: run.generation) || Date() >= run.deadline { return false }
+        guard canContinueMaintenance(run) else { return false }
         if let remaining = backgroundTimeRemainingIfInBackground(), remaining < 10 { return false }
         return true
     }
@@ -148,6 +153,10 @@ extension OpenWearablesHealthSDK {
         let store = run.store
         guard !isSyncCancelled(generation: run.generation) else { return }
         store.flush()
+        guard canContinueMaintenance(run) else {
+            sendDeletionsNotFoundLog(run.notFoundByType)
+            return
+        }
         let target = deletionTargetDay()
         let states = run.types.map { store.state($0.identifier, targetDay: target) }
         let ready = states.filter(\.isReady).count
@@ -169,6 +178,7 @@ extension OpenWearablesHealthSDK {
     // MARK: Pending deletions
 
     private func resolvePendingDeletions(_ run: MaintenanceRun, completion: @escaping () -> Void) {
+        guard hasMaintenanceTime(run) else { completion(); return }
         let pending = run.store.pendingDeletions()
         let types = run.types.filter { pending[$0.identifier] != nil }
         resolveDeletions(run, types: types, index: 0, completion: completion)
@@ -181,66 +191,87 @@ extension OpenWearablesHealthSDK {
             guard let self = self else { completion(); return }
             self.resolveDeletions(run, types: types, index: index + 1, completion: completion)
         }
-        checkDays(run, type: type, days: daysToCheck(run, type: type), index: 0, next: next)
+        guard let days = daysToCheck(run, type: type) else { next(); return }
+        checkDays(run, type: type, days: days, index: 0, next: next)
     }
 
-    /// Settles the type when every pending deletion is accounted for or every day it may be in is checked;
-    /// otherwise returns the days still to check, those most deletions point to first.
-    private func daysToCheck(_ run: MaintenanceRun, type: HKSampleType) -> [Int] {
+    private struct DayMatch {
+        let day: Int
+        let ids: Set<UUID>
+    }
+
+    /// Plan once against the original filters. Above the match limit, visit
+    /// all days using count-based settlement without a UUID × day scan.
+    private func daysToCheck(_ run: MaintenanceRun, type: HKSampleType) -> [DayMatch]? {
         let store = run.store
         let target = deletionTargetDay()
-        guard var ids = store.pendingDeletions()[type.identifier] else { return [] }
+        guard let batch = store.pendingBatch(type.identifier) else { return nil }
         let state = store.state(type.identifier, targetDay: target)
-        let exhaustive = ids.count <= OpenWearablesHealthSDK.deletionMatchLimit
-        var matches: [Int: Int] = [:]
-        var unmatched: [UUID] = []
-        for id in exhaustive ? Array(ids) : Array(ids.prefix(OpenWearablesHealthSDK.deletionMatchLimit)) {
-            let days = state.days(containing: id)
-            if days.isEmpty { unmatched.append(id) }
-            days.forEach { matches[$0, default: 0] += 1 }
+        let progress = state.progress(for: batch.ids, key: batch.key)
+        let exhaustive = batch.ids.count <= Self.deletionMatchLimit
+        var matches: [DayMatch] = []
+        let days = Set(state.days.keys).union((state.retired ?? [:]).keys)
+        for day in days.subtracting(progress.checkedDays) {
+            guard canContinueMaintenance(run) else { return nil }
+            var ids = Set<UUID>()
+            if exhaustive {
+                let current = state.days[day]
+                let retired = state.retired?[day]
+                for (index, id) in batch.ids.enumerated() {
+                    if index.isMultiple(of: 64), !canContinueMaintenance(run) { return nil }
+                    if current?.mightContain(id) == true || retired?.mightContain(id) == true {
+                        ids.insert(id)
+                    }
+                }
+                if ids.isEmpty { continue }
+            }
+            matches.append(DayMatch(day: day, ids: ids))
         }
-        if exhaustive, state.isReady, !unmatched.isEmpty, (state.progress?.accounted ?? 0) == 0 {
-            run.deletionsUnresolved += unmatched.count
-            run.notFoundByType[type.identifier, default: 0] += unmatched.count
-            store.removePending(type.identifier, ids: unmatched)
-            ids.subtract(unmatched)
-            logDiagnostic("\(shortTypeName(type.identifier)): \(unmatched.count) deletions not in the day filters, ignored")
-        }
-        guard !ids.isEmpty else {
-            store.update(type.identifier, targetDay: target) { $0.progress = nil }
-            return []
-        }
-
-        let progress = state.progress(for: ids)
-        let candidates = exhaustive ? Set(matches.keys) : Set(state.days.keys).union((state.retired ?? [:]).keys)
-        let remaining = candidates.subtracting(progress.checkedDays)
-        if progress.accounted == ids.count || (remaining.isEmpty && state.isReady) {
-            settleDeletions(run, type: type, ids: ids)
-            return []
-        }
+        guard canContinueMaintenance(run) else { return nil }
         store.update(type.identifier, targetDay: target) { $0.progress = progress }
-        return remaining.sorted { (matches[$0] ?? 0, $0) > (matches[$1] ?? 0, $1) }
+        return matches.sorted { ($0.ids.count, $0.day) > ($1.ids.count, $1.day) }
     }
 
-    /// Progress goes to disk before the deletions leave, so a kill in between only checks them again.
-    private func settleDeletions(_ run: MaintenanceRun, type: HKSampleType, ids: Set<UUID>) {
+    private func settleDeletions(_ run: MaintenanceRun, type: HKSampleType, days: [DayMatch]) {
         let store = run.store
-        store.update(type.identifier, targetDay: deletionTargetDay()) { $0.progress = nil }
+        let target = deletionTargetDay()
+        let state = store.state(type.identifier, targetDay: target)
+        guard let progress = state.progress, let batch = store.pendingBatch(type.identifier),
+              progress.pendingKey == batch.key else { return }
+        let count = batch.ids.count
+        let bulk = count > Self.deletionMatchLimit
+        let fullyAccounted = progress.accounted == count
+        guard (bulk && fullyAccounted) ||
+                (state.isReady && days.allSatisfy({ progress.checkedDays.contains($0.day) })) else { return }
+
+        // Flush the replacement and its evidence together. If the process dies
+        // before pending.json is cleared, restart still knows which IDs matched.
         store.flush()
-        store.removePending(type.identifier, ids: Array(ids))
-        run.deletionsResolved += ids.count
+        guard canContinueMaintenance(run), store.settlePending(type.identifier, key: batch.key) else { return }
+        store.update(type.identifier, targetDay: target) { $0.progress = nil }
+        // Old progress files only have a count for exact days. Never add it
+        // to the matching IDs, which could double-count the same replacement.
+        let covered = max(progress.accounted, progress.replacedIDs?.count ?? 0)
+        let unmatched = bulk ? 0 : max(0, count - covered)
+        run.deletionsResolved += count - unmatched
+        if unmatched > 0 {
+            run.deletionsUnresolved += unmatched
+            run.notFoundByType[type.identifier, default: 0] += unmatched
+            logDiagnostic("\(shortTypeName(type.identifier)): \(unmatched) deletions not in the day filters, ignored")
+        }
     }
 
-    /// Reads a day, then asks HealthKit what changed since the sync. A day whose exact filter shows nothing
-    /// missing is not sent; any other day is resent whole. New deletions end the type for this run.
-    private func checkDays(_ run: MaintenanceRun, type: HKSampleType, days: [Int], index: Int, next: @escaping () -> Void) {
+    /// Only clean reads and successful replacements count as checked. Failed
+    /// reads and failed uploads stay eligible on the next maintenance pass.
+    private func checkDays(_ run: MaintenanceRun, type: HKSampleType, days: [DayMatch], index: Int, next: @escaping () -> Void) {
+        guard hasMaintenanceTime(run) else { next(); return }
         guard index < days.count else {
-            if !days.isEmpty { _ = daysToCheck(run, type: type) }
+            settleDeletions(run, type: type, days: days)
             next()
             return
         }
-        guard hasMaintenanceTime(run) else { next(); return }
-        let day = days[index]
+        let match = days[index]
+        let day = match.day
         let store = run.store
         let typeId = type.identifier
         let checkNext = { [weak self] in
@@ -250,15 +281,16 @@ extension OpenWearablesHealthSDK {
 
         readSamples(type: type, from: DeletionDay.start(day), to: DeletionDay.start(day + 1)) { [weak self] samples in
             guard let self = self else { next(); return }
-            guard self.hasMaintenanceTime(run), let samples = samples else { next(); return }
+            guard self.hasMaintenanceTime(run) else { next(); return }
+            guard let samples else { checkNext(); return }
             self.changesSinceSync(type: type) { [weak self] changes in
                 guard let self = self else { next(); return }
+                guard self.hasMaintenanceTime(run) else { next(); return }
                 if let deleted = changes?.deleted, !deleted.isEmpty {
                     store.addPending(typeId, ids: deleted)
                     next()
                     return
                 }
-                guard self.hasMaintenanceTime(run) else { next(); return }
                 let target = self.deletionTargetDay()
                 let ids = samples.map(\.uuid)
                 let check = store.state(typeId, targetDay: target).check(day: day, present: ids, addedSinceSync: changes?.added)
@@ -270,18 +302,23 @@ extension OpenWearablesHealthSDK {
                 }
                 self.resendDay(run, type: type, day: day, samples: samples, check: check) { [weak self] ok in
                     guard let self = self else { next(); return }
+                    guard !self.isSyncCancelled(generation: run.generation) else { next(); return }
                     guard ok else { checkNext(); return }
                     let today = DeletionDay.number(Date())
                     store.update(typeId, targetDay: self.deletionTargetDay()) { state in
                         state.replaceDay(day, ids: ids, today: today)
                         state.progress?.checkedDays.insert(day)
+                        if !match.ids.isEmpty {
+                            if state.progress?.replacedIDs == nil { state.progress?.replacedIDs = [] }
+                            state.progress?.replacedIDs?.formUnion(match.ids)
+                        }
                         if case .missing(let count) = check { state.progress?.accounted += count }
                     }
                     store.flush()
                     run.daysResent += 1
                     let accounted = store.state(typeId, targetDay: target).progress?.accounted ?? 0
-                    if let pending = store.pendingDeletions()[typeId], accounted == pending.count {
-                        self.settleDeletions(run, type: type, ids: pending)
+                    if accounted > Self.deletionMatchLimit, accounted == store.pendingBatch(typeId)?.ids.count {
+                        self.settleDeletions(run, type: type, days: days)
                         next()
                         return
                     }
@@ -346,9 +383,15 @@ extension OpenWearablesHealthSDK {
         let startDay = max(target, endDay - OpenWearablesHealthSDK.deletionIndexWindowDays)
         readSamples(type: type, from: DeletionDay.start(startDay), to: DeletionDay.start(endDay)) { [weak self] samples in
             guard let self = self else { completion(); return }
-            guard !self.isSyncCancelled(generation: run.generation), let samples = samples else { completion(); return }
+            guard self.hasMaintenanceTime(run) else { completion(); return }
+            guard let samples else {
+                // Keep this window open for retry. Other types can still make progress.
+                self.buildDeletionIndex(run, typeIndex: typeIndex + 1, completion: completion)
+                return
+            }
             var byDay: [Int: [UUID]] = [:]
-            for sample in samples {
+            for (index, sample) in samples.enumerated() {
+                if index.isMultiple(of: 256), !self.canContinueMaintenance(run) { completion(); return }
                 byDay[DeletionDay.number(sample.startDate), default: []].append(sample.uuid)
             }
             store.update(type.identifier, targetDay: target) { state in
@@ -366,17 +409,27 @@ extension OpenWearablesHealthSDK {
     /// A day a pending deletion still maps to is left as it is: rebuilt from HealthKit it would lose that id.
     /// Old filters of rebuilt days go once a type has no pending deletion: the sync before this run reported
     /// every deletion since their rebuild.
-    private func rebuildOverfullDays(_ run: MaintenanceRun, completion: @escaping () -> Void) {
+    internal func rebuildOverfullDays(_ run: MaintenanceRun, completion: @escaping () -> Void) {
+        guard hasMaintenanceTime(run) else { completion(); return }
         let store = run.store
         let target = deletionTargetDay()
         let pending = store.pendingDeletions()
-        let overfull = run.types.flatMap { type -> [(HKSampleType, Int)] in
+        var overfull: [(HKSampleType, Int)] = []
+        for type in run.types {
+            guard canContinueMaintenance(run) else { completion(); return }
             let ids = pending[type.identifier] ?? []
+            guard ids.count <= Self.deletionMatchLimit else { continue }
             let state = releaseRetiredIfReported(type, store: store, targetDay: target, hasPending: !ids.isEmpty)
-            let owed = Set(ids.flatMap { state.days(containing: $0) })
-            return state.days
-                .filter { $0.value.isOverfull && !owed.contains($0.key) && state.retired?[$0.key] == nil }
-                .map { (type, $0.key) }
+            dayLoop: for (day, filter) in state.days {
+                guard canContinueMaintenance(run) else { completion(); return }
+                guard filter.isOverfull, state.retired?[day] == nil else { continue }
+                for (index, id) in ids.enumerated() {
+                    if index.isMultiple(of: 64), !canContinueMaintenance(run) { completion(); return }
+                    if filter.mightContain(id) { continue dayLoop }
+                }
+                // Only a complete negative scan permits replacing this filter.
+                overfull.append((type, day))
+            }
         }
         rebuildDays(run, days: overfull, index: 0, completion: completion)
     }
@@ -404,9 +457,11 @@ extension OpenWearablesHealthSDK {
         let (type, day) = days[index]
         readSamples(type: type, from: DeletionDay.start(day), to: DeletionDay.start(day + 1)) { [weak self] samples in
             guard let self = self else { completion(); return }
-            guard !self.isSyncCancelled(generation: run.generation), let samples = samples else { completion(); return }
-            self.storeRebuiltDay(type, day: day, ids: samples.map(\.uuid), store: run.store)
-            run.daysRebuilt += 1
+            guard self.hasMaintenanceTime(run) else { completion(); return }
+            if let samples {
+                self.storeRebuiltDay(type, day: day, ids: samples.map(\.uuid), store: run.store)
+                run.daysRebuilt += 1
+            }
             self.rebuildDays(run, days: days, index: index + 1, completion: completion)
         }
     }

@@ -13,6 +13,8 @@ final class FullExportResendTests: XCTestCase {
         private var samples: [String: [HKSample]] = [:]
         private var anchorValues: [Data: Int] = [:]
         var onWindowRead: (() -> Void)?
+        var windowOverride: ((HKSampleType, Date, Date) -> [HKSample]?)?
+        var onCrawl: (() -> Void)?
         var anchoredOverride: ((HKQueryAnchor?, Int) -> HKQueryAnchor?)?
 
         func add(_ new: [HKSample], to type: HKSampleType) {
@@ -33,13 +35,15 @@ final class FullExportResendTests: XCTestCase {
         }
 
 
-        func samplesStarting(type: HKSampleType, from start: Date, to end: Date) -> [HKSample] {
+        func samplesStarting(type: HKSampleType, from start: Date, to end: Date) -> [HKSample]? {
             onWindowRead?()
+            if let windowOverride { return windowOverride(type, start, end) }
             lock.lock(); defer { lock.unlock() }
             return (samples[type.identifier] ?? []).filter { $0.startDate >= start && $0.startDate < end }
         }
 
         func newestFirst(type: HKSampleType, start: Date?, olderThan: Date?, limit: Int) -> [HKSample] {
+            onCrawl?()
             lock.lock(); defer { lock.unlock() }
             let page = Array((samples[type.identifier] ?? [])
                 .filter { s in start.map { s.endDate >= $0 } ?? true }

@@ -101,8 +101,9 @@ extension OpenWearablesHealthSDK {
                 return false
             }
             state.completedTypes.insert(typeIdentifier)
-        } else if anchorData != nil && !deletionStore().savePendingIfUnsaved() {
-            return false
+        } else {
+            if anchorData != nil && !deletionStore().savePendingIfUnsaved() { return false }
+            if !state.fullExport { state.completedTypes.remove(typeIdentifier) }
         }
 
         progress.sentCount += sentInChunk

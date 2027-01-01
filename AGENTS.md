@@ -89,7 +89,14 @@ helper, or partial coverage is not an equivalent implementation.
    [OpenWearablesHealthSDK.swift](Sources/OpenWearablesHealthSDK/OpenWearablesHealthSDK.swift),
    `deferOutboxRetryIfSyncInProgress`, `retryOutboxAfterSync`, and `finishSync`
    hand off a deferred retry atomically rather than dropping it when sync
-   owns the slot. Upstream's skip can strand a retry; losing the preflight
+   owns the slot. In `handleSuccessfulUpload` and
+   [URLSessionDelegate.swift](Sources/OpenWearablesHealthSDK/Internal/URLSessionDelegate.swift),
+   keep the item, payload and single or combined anchor file after a 2xx
+   until all required anchors save. Check the user and session epoch before
+   writing progress. Set `fullDone` only after the final anchor succeeds.
+   Current uploads use the foreground path, but pre-0.14 files can still
+   replay. Unconditional cleanup loses the retry on a blocked write.
+   Upstream's skip can strand a retry; losing the preflight
    ordering can cause unnecessary refresh requests or leave invalid files
    behind after auth failure. Regression: `OutboxRetryTests`.
    Candidate for upstreaming.
@@ -105,7 +112,15 @@ helper, or partial coverage is not an equivalent implementation.
    and rechecks opt-in after async refresh; skipped sends with a completion
    still complete. Preserve local `onLog`/console diagnostics and the
    [README.md](README.md) example. Upstream would resume unsolicited `/logs`
-   traffic. Regression: `RemoteSyncLoggingTests` and `SyncSessionTrackingTests`.
+   traffic. In `Deletions.swift`, keep the candidate IDs from the original
+   filters for each successful day replacement in `DeletionProgress.replacedIDs`
+   in [DeletionIndex.swift](Sources/OpenWearablesHealthSDK/Internal/DeletionIndex.swift).
+   Otherwise replacing an inexact or retired filter erases the evidence
+   before the next check and reports false misses. Clean reads are distinct
+   from resends. Flush progress before settling the same pending batch.
+   An ID deleted before its initial day is indexed can still lack a day to
+   replace. Regression: `RemoteSyncLoggingTests`, `SyncSessionTrackingTests`
+   and `MaintenanceRecoveryTests`. Candidate for upstreaming.
 5. **Incremental head stream during historical backfill.** In
    [OpenWearablesHealthSDK.swift](Sources/OpenWearablesHealthSDK/OpenWearablesHealthSDK.swift),
    keep `RoundRobinState.headBound`, `TypeRoundResult.isIncremental`, and the
@@ -161,12 +176,26 @@ helper, or partial coverage is not an equivalent implementation.
    including error and reactive-retry paths. Keep it serial so progress writes
    and rounds stay ordered. Dispatch post-round flushing and deletion
    maintenance asynchronously even when a resumed session is already drained.
-   In `collectAllData`, funnel cancellation and normal completion through
-   `finishSync` once so the deferred outbox retry runs. Never wait synchronously on this queue from main:
+   In `collectDataForRun`, keep the current session for maintenance upload
+   attribution. Close a persisted drain before choosing the next mode.
+   `processTypesRoundRobin` polls completed types on partial resume so fresh
+   samples don't wait for another trigger. Funnel cancellation and normal
+   completion through `finishSync` once. Coalesce observers under `syncLock`
+   and reserve the next serial pass before releasing the old generation.
+   Cancellation or session replacement invalidates queued work. The last
+   owner hands off the deferred outbox retry.
+   In `Deletions.swift`, yield to observers, cancellation and the deadline.
+   `buildDeletionIndex` and `rebuildDays` skip failed reads without recording
+   coverage so a persistent error can't starve later types. Above
+   `deletionMatchLimit`, `daysToCheck` visits days without per-ID matching
+   and `rebuildOverfullDays` skips that type. Only rebuild overfull days
+   after ruling out pending matches and retained filters. Otherwise bulk
+   deletions can exhaust the sync budget or lose the only record of a day.
+   Never wait synchronously on this queue from main:
    the round loop can synchronously read UIKit state on main. Callers of
    `resumeSync` and `syncAll` must hop to main for UI work. Upstream delivery
    would put post-upload file I/O back on main and drop frames while syncing.
-   Regression: `UploadPathTests`. Candidate for upstreaming.
+   Regression: `UploadPathTests` and `MaintenanceRecoveryTests`. Candidate for upstreaming.
 8. **Use a DST-aware device zone when sample metadata is missing.**
    [Types.swift](Sources/OpenWearablesHealthSDK/Internal/Types.swift)’s
    `_zoneOffsetString`, `_formatZoneOffset`, and `deviceTimeZone` use valid

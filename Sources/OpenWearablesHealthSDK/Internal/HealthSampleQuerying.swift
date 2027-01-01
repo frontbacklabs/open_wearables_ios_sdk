@@ -11,5 +11,5 @@ internal protocol HealthSampleQuerying: AnyObject {
     func anchored(type: HKSampleType, start: Date?, anchor: HKQueryAnchor?, limit: Int)
         -> (samples: [HKSample], newAnchor: HKQueryAnchor?)
     /// Deletion maintenance uses strict start dates, independent of the crawl's end-date order.
-    func samplesStarting(type: HKSampleType, from start: Date, to end: Date) -> [HKSample]
+    func samplesStarting(type: HKSampleType, from start: Date, to end: Date) -> [HKSample]?
 }

@@ -188,12 +188,11 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
     internal var deletionQuerySucceededTypes: Set<String> = []
     
     // Debouncing
-    private var pendingSyncWorkItem: DispatchWorkItem?
+    private var pendingObserverID: UUID?
     private let syncDebounceQueue = DispatchQueue(label: "health_sync_debounce")
     private var observerBgTask: UIBackgroundTaskIdentifier = .invalid
     
     // Sync flags
-    internal var isInitialSyncInProgress = false
     private var isSyncing: Bool = false
     private let syncLock = NSLock()
     internal var fullSyncStartTime: Date?
@@ -202,6 +201,14 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
     /// run gets a new generation, so a late callback from the previous one is discarded
     /// by its own checkpoint instead of racing a shared boolean.
     private var syncGeneration: Int = 0
+    private var syncSessionEpoch = 0
+    // Protected by syncLock. A reserved pass already covers observers arriving
+    // between the previous generation's finish and the first fetch of the next.
+    private enum ObserverPass { case idle, requested, reserved }
+    private var observerPass = ObserverPass.idle
+    internal var observerPassRequested: Bool {
+        syncLock.withLock { observerPass == .requested }
+    }
     /// Every generation up to and including this one has been cancelled.
     private var cancelledGeneration: Int = 0
     private var cancelRequestedAt: Date?
@@ -248,6 +255,16 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
 
     internal func currentSessionEpoch() -> Int {
         tokenRefreshLock.withLock { sessionEpoch }
+    }
+
+    /// Serialize a legacy callback's final defaults write with session
+    /// replacement. Keep file I/O, logging and callbacks outside this lock.
+    internal func setOutboxProgress(_ value: Any, forKey key: String, epoch: Int) -> Bool {
+        tokenRefreshLock.withLock {
+            guard sessionEpoch == epoch else { return false }
+            defaults.set(value, forKey: key)
+            return true
+        }
     }
     
     // Outbox retry state
@@ -679,7 +696,6 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
                 self.logMessage("Sync started")
             } else {
                 self.logMessage("Sync failed to start")
-                self.isInitialSyncInProgress = false
             }
         }
         
@@ -852,34 +868,60 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
     }
     
     internal func triggerCombinedSync() {
-        if isInitialSyncInProgress {
-            logMessage("Skipping - initial sync in progress")
+        // Check before debounce, including the initial export's maintenance.
+        let epoch = currentSessionEpoch()
+        syncLock.lock()
+        if isSyncing {
+            requestObserverPassLocked(epoch: epoch)
+            syncLock.unlock()
             return
         }
-        
-        if observerBgTask == .invalid {
-            observerBgTask = UIApplication.shared.beginBackgroundTask(withName: "health_combined_sync") {
-                self.logMessage("Background task expired - cancelling in-flight uploads")
-                self.cancelInFlightSyncUploads(reason: "backgroundExpiration")
-                UIApplication.shared.endBackgroundTask(self.observerBgTask)
-                self.observerBgTask = .invalid
+        let request = UUID()
+        let previous = observerBgTask
+        observerBgTask = .invalid
+        pendingObserverID = request
+        syncLock.unlock()
+
+        let task = UIApplication.shared.beginBackgroundTask(withName: "health_combined_sync") { [weak self] in
+            guard let self, self.endObserverTask(request) else { return }
+            self.cancelInFlightSyncUploads(reason: "backgroundExpiration")
+        }
+        if previous != .invalid { UIApplication.shared.endBackgroundTask(previous) }
+        syncLock.lock()
+        guard pendingObserverID == request else {
+            syncLock.unlock()
+            if task != .invalid { UIApplication.shared.endBackgroundTask(task) }
+            return
+        }
+        observerBgTask = task
+        syncLock.unlock()
+
+        syncDebounceQueue.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+            guard let self else { return }
+            guard let generation = self.beginSyncRun(observer: true, request: request, expectedEpoch: epoch) else {
+                self.endObserverTask(request)
+                return
+            }
+            self.collectDataForRun(generation: generation, fullExport: false, isBackground: false,
+                                   trigger: .healthKitObserver) {
+                self.endObserverTask(request)
             }
         }
-        
-        pendingSyncWorkItem?.cancel()
-        
-        let workItem = DispatchWorkItem { [weak self] in
-            guard let self = self else { return }
-            self.syncAll(fullExport: false, trigger: .healthKitObserver) {
-                if self.observerBgTask != .invalid {
-                    UIApplication.shared.endBackgroundTask(self.observerBgTask)
-                    self.observerBgTask = .invalid
-                }
-            }
+    }
+
+    @discardableResult
+    private func endObserverTask(_ request: UUID) -> Bool {
+        syncLock.lock()
+        guard pendingObserverID == request else {
+            syncLock.unlock()
+            return false
         }
-        
-        pendingSyncWorkItem = workItem
-        syncDebounceQueue.asyncAfter(deadline: .now() + 2.0, execute: workItem)
+        let task = observerBgTask
+        pendingObserverID = nil
+        observerBgTask = .invalid
+        syncLock.unlock()
+        if task != .invalid { UIApplication.shared.endBackgroundTask(task) }
+        return true
     }
     
     internal func collectAllData(
@@ -888,8 +930,21 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
         trigger: SyncTrigger,
         completion: @escaping () -> Void
     ) {
-        guard let generation = beginSyncRun() else {
+        guard let generation = beginSyncRun(observer: trigger == .healthKitObserver) else {
             logMessage("Sync in progress, skipping")
+            completion()
+            return
+        }
+        collectDataForRun(generation: generation, fullExport: fullExport, isBackground: isBackground,
+                          trigger: trigger, completion: completion)
+    }
+
+    private func collectDataForRun(
+        generation: Int, fullExport: Bool, isBackground: Bool, trigger: SyncTrigger,
+        completion: @escaping () -> Void
+    ) {
+        guard !isSyncCancelled(generation: generation) else {
+            finishSync(generation: generation)
             completion()
             return
         }
@@ -919,7 +974,17 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
         let typeNames = queryableTypes.map { shortTypeName($0.identifier) }.joined(separator: ", ")
         logMessage("Types to sync (\(queryableTypes.count)): \(typeNames)")
         
-        let existingState = loadSyncState()
+        // Maintenance retains the session for replacement upload attribution.
+        // A kill or cancellation there leaves a drained session on disk. Close
+        // that session before choosing the next mode, including initial kickoff.
+        var existingState = loadSyncState()
+        let drained = existingState.map { state in
+            queryableTypes.allSatisfy { state.completedTypes.contains($0.identifier) }
+        } ?? false
+        if drained {
+            finalizeSyncState()
+            existingState = nil
+        }
         let fullDone = defaults.bool(forKey: fullDoneKey())
 
         let effectiveFullExport: Bool
@@ -928,7 +993,7 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
         } else if !fullDone {
             effectiveFullExport = true
         } else {
-            effectiveFullExport = fullExport
+            effectiveFullExport = fullExport && !drained
         }
         if effectiveFullExport && !fullExport {
             logMessage("Escalating to full export (initial export not completed yet)")
@@ -1081,7 +1146,9 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
         rrState.headBound = syncStartDate().map { max(headBound, $0) } ?? headBound
         
         let resumeInfo = getResumeCursors()
-        rrState.completedTypes = resumeInfo.completedTypes
+        // A new live trigger also polls types drained before a partial pause.
+        // Full exports already poll those alongside their unfinished crawls.
+        if fullExport { rrState.completedTypes = resumeInfo.completedTypes }
         rrState.olderThanCursors = resumeInfo.olderThanCursors
         for (id, data) in resumeInfo.anchorDataCursors {
             if let anchor = try? NSKeyedUnarchiver.unarchivedObject(ofClass: HKQueryAnchor.self, from: data) {
@@ -1888,10 +1955,21 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
     
     // MARK: - Sync run lifecycle
     
-    /// Claims the sync slot for a new run and returns its generation, or nil when
-    /// another run still owns it.
-    internal func beginSyncRun() -> Int? {
+    private func requestObserverPassLocked(epoch: Int) {
+        if observerPass == .idle && cancelRequestedAt == nil && syncSessionEpoch == epoch {
+            observerPass = .requested
+        }
+    }
+
+    /// Claim or defer atomically with finishSync. A separate busy check loses
+    /// the request if the current owner finishes between the check and enqueue.
+    internal func beginSyncRun(observer: Bool = false, request: UUID? = nil, expectedEpoch: Int? = nil) -> Int? {
+        let epoch = currentSessionEpoch()
         syncLock.lock()
+        if let request, pendingObserverID != request || expectedEpoch != epoch {
+            syncLock.unlock()
+            return nil
+        }
         
         var takeOverStaleRun = false
         if isSyncing {
@@ -1900,6 +1978,7 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
             // preferable to silently starting a second writer on SyncState.
             guard let requestedAt = cancelRequestedAt,
                   Date().timeIntervalSince(requestedAt) > OpenWearablesHealthSDK.cancelledSyncTakeoverDelay else {
+                if observer { requestObserverPassLocked(epoch: epoch) }
                 syncLock.unlock()
                 return nil
             }
@@ -1908,6 +1987,8 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
         }
         
         syncGeneration += 1
+        syncSessionEpoch = epoch
+        observerPass = .idle
         isSyncing = true
         cancelRequestedAt = nil
         let generation = syncGeneration
@@ -1921,9 +2002,10 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
     
     /// True once this run has been cancelled, or once a newer run has taken the slot.
     internal func isSyncCancelled(generation: Int) -> Bool {
+        let epoch = currentSessionEpoch()
         syncLock.lock()
         defer { syncLock.unlock() }
-        return generation <= cancelledGeneration || generation != syncGeneration
+        return generation <= cancelledGeneration || generation != syncGeneration || syncSessionEpoch != epoch
     }
     
     /// Atomically records an outbox retry when a sync owns the slot. Holding the sync
@@ -1951,14 +2033,31 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
     /// Releases the sync slot. A run that has already lost the slot to a newer one
     /// must not clear it, otherwise it would let a third run start on top of a live one.
     internal func finishSync(generation: Int) {
+        let epoch = currentSessionEpoch()
         syncLock.lock()
-        guard generation == syncGeneration else {
+        guard generation == syncGeneration, isSyncing else {
             syncLock.unlock()
             return
         }
         fullSyncStartTime = nil
+        // Transfer ownership under the same lock. No other writer can take
+        // the slot in the queue hop. The final owner drains the outbox flag.
+        if observerPass == .requested && cancelRequestedAt == nil && syncSessionEpoch == epoch {
+            syncGeneration += 1
+            let next = syncGeneration
+            observerPass = .reserved
+            syncLock.unlock()
+            syncContinuationQueue.async {
+                self.syncLock.withLock {
+                    if self.syncGeneration == next { self.observerPass = .idle }
+                }
+                self.collectDataForRun(generation: next, fullExport: false, isBackground: false,
+                                       trigger: .healthKitObserver, completion: {})
+            }
+            return
+        }
+        observerPass = .idle
         isSyncing = false
-        isInitialSyncInProgress = false
         cancelRequestedAt = nil
         syncLock.unlock()
 
@@ -2035,12 +2134,12 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
         
         syncLock.lock()
         cancelledGeneration = syncGeneration
+        observerPass = .idle
         cancelRequestedAt = Date()
-        isInitialSyncInProgress = false
+        let task = observerBgTask
+        observerBgTask = .invalid
+        pendingObserverID = nil
         syncLock.unlock()
-        
-        pendingSyncWorkItem?.cancel()
-        pendingSyncWorkItem = nil
         
         // `isSyncing` stays set until the running loop reaches a checkpoint and unwinds
         // through `finishSync(generation:)`. Clearing it here would let a second sync
@@ -2054,10 +2153,7 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
             for task in tasks { task.cancel() }
         }
         
-        if observerBgTask != .invalid {
-            UIApplication.shared.endBackgroundTask(observerBgTask)
-            observerBgTask = .invalid
-        }
+        if task != .invalid { UIApplication.shared.endBackgroundTask(task) }
         
         logMessage("Sync cancelled")
     }

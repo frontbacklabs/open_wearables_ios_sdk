@@ -7,6 +7,80 @@ import XCTest
 /// sending the same item twice. See issue #34.
 final class OutboxRetryTests: XCTestCase {
 
+    func testLegacySingleAndCombinedKeepAllFilesUntilAnchorSaveSucceeds() {
+        for combined in [false, true] {
+            withIsolatedSDK(userId: UUID().uuidString) { sdk, directory in
+                let user = sdk.userKey()
+                let done = sdk.fullDoneKey()
+                let first = sdk.anchorKey(typeIdentifier: "first", userKey: user)
+                let second = sdk.anchorKey(typeIdentifier: "second", userKey: user)
+                defer { for key in [done, first, second] { sdk.defaults.removeObject(forKey: key) } }
+                let leftover = writeLeftover(in: directory, withPayload: true, age: 60)
+                let file = directory.appendingPathComponent("anchors.bin")
+                let one = Data([1]), two = Data([2])
+                let data = combined ? try! NSKeyedArchiver.archivedData(
+                    withRootObject: ["first": one, "second": two], requiringSecureCoding: true
+                ) : one
+                try! data.write(to: file)
+                let item = OpenWearablesHealthSDK.OutboxItem(typeIdentifier: combined ? "combined" : "first",
+                    userKey: user, payloadPath: leftover.payload.path, anchorPath: file.path, wasFullExport: true)
+                try! JSONEncoder().encode(item).write(to: leftover.item)
+                let store = sdk.deletionStore()
+                let blocked = store.directory.appendingPathComponent("pending.json")
+                try! FileManager.default.createDirectory(at: blocked, withIntermediateDirectories: true)
+                XCTAssertFalse(store.addPending("first", ids: [UUID()]))
+                if combined { sdk.defaults.set(one, forKey: first) } // interrupted after the first save
+                StubURLProtocol.install { _ in .status(200) }
+                let received = expectation(description: "stub 2xx")
+                let task = sdk.foregroundSession.dataTask(with: sdk.syncEndpoint!) { _, _, _ in received.fulfill() }
+                task.taskDescription = [leftover.item.path, leftover.payload.path, file.path, "\(sdk.currentSessionEpoch())"].joined(separator: "|")
+                task.resume()
+                wait(for: [received], timeout: 3)
+                func complete() {
+                    sdk.urlSession(sdk.foregroundSession, task: task, didCompleteWithError: nil)
+                }
+                complete()
+                XCTAssertFalse(sdk.defaults.bool(forKey: done))
+                XCTAssertEqual(sdk.defaults.data(forKey: first), combined ? one : nil)
+                XCTAssertNil(sdk.defaults.data(forKey: second))
+                XCTAssertTrue(leftover.itemExists && leftover.payloadExists && FileManager.default.fileExists(atPath: file.path))
+                try! FileManager.default.removeItem(at: blocked)
+                complete()
+                XCTAssertEqual(sdk.defaults.data(forKey: first), one)
+                XCTAssertEqual(sdk.defaults.data(forKey: second), combined ? two : nil)
+                XCTAssertTrue(sdk.defaults.bool(forKey: done))
+                XCTAssertFalse(leftover.itemExists || leftover.payloadExists || FileManager.default.fileExists(atPath: file.path))
+                sdk.defaults.set(Data([3]), forKey: first)
+                complete()
+                XCTAssertEqual(sdk.defaults.data(forKey: first), Data([3]))
+            }
+        }
+    }
+
+
+    func testStaleLegacyItemsCannotCompleteAnotherUsersExport() {
+        withIsolatedSDK(userId: UUID().uuidString) { sdk, directory in
+            for type in ["combined", "first"] {
+                let stale = "user.\(UUID().uuidString)"
+                let leftover = writeLeftover(in: directory, withPayload: true, age: 60)
+                let file = directory.appendingPathComponent("anchors.bin")
+                try! Data([1]).write(to: file)
+                let item = OpenWearablesHealthSDK.OutboxItem(
+                    typeIdentifier: type, userKey: stale, payloadPath: leftover.payload.path,
+                    anchorPath: file.path, wasFullExport: true
+                )
+                try! JSONEncoder().encode(item).write(to: leftover.item)
+                XCTAssertTrue(sdk.handleSuccessfulUpload(itemPath: leftover.item.path, anchorPath: file.path))
+                XCTAssertFalse(leftover.itemExists)
+                XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+                for user in [stale, sdk.userKey()] {
+                    XCTAssertFalse(sdk.defaults.bool(forKey: "fullDone.\(user)"))
+                    XCTAssertNil(sdk.defaults.data(forKey: sdk.anchorKey(typeIdentifier: "first", userKey: user)))
+                }
+            }
+        }
+    }
+
     private struct Leftover {
         let item: URL
         let payload: URL
@@ -139,7 +213,7 @@ final class OutboxRetryTests: XCTestCase {
                 sdk.sampleQueryOverride = oldQueries
             }
             sdk.resetAllAnchors()
-            // A resumed run with all types already drained reaches maintenance synchronously.
+            // Recover a drained historical session before the new live pass.
             _ = sdk.startNewSyncState(fullExport: true, types: [type])
             let anchor = try? NSKeyedArchiver.archivedData(withRootObject: HKQueryAnchor(fromValue: 1), requiringSecureCoding: true)
             sdk.updateTypeProgress(typeIdentifier: type.identifier, sentInChunk: 1, isComplete: true, anchorData: anchor)
@@ -163,8 +237,8 @@ final class OutboxRetryTests: XCTestCase {
             }
             wait(for: [reading, finished], timeout: 10)
             XCTAssertFalse(leftover.itemExists)
-            XCTAssertFalse(sdk.defaults.bool(forKey: sdk.fullDoneKey()))
-            XCTAssertNotNil(sdk.loadSyncState())
+            XCTAssertTrue(sdk.defaults.bool(forKey: sdk.fullDoneKey()))
+            XCTAssertEqual(sdk.loadSyncState()?.syncType, "live")
             XCTAssertNil(sdk.fullSyncStartTime)
 
             // With an already built index, even maintenance has no asynchronous reads to move it off main.

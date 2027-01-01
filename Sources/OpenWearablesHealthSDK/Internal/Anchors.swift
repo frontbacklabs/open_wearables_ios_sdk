@@ -23,12 +23,14 @@ extension OpenWearablesHealthSDK {
 
     /// Held back while reported deletions are only in memory: a saved anchor would never report them again.
     @discardableResult
-    internal func saveAnchorData(_ data: Data, typeIdentifier: String, userKey: String) -> Bool {
+    internal func saveAnchorData(_ data: Data, typeIdentifier: String, userKey: String, outboxEpoch: Int? = nil) -> Bool {
         guard deletionStore().savePendingIfUnsaved() else {
             logDiagnostic("\(shortTypeName(typeIdentifier)): anchor not saved, deletions are not on disk yet")
             return false
         }
-        defaults.set(data, forKey: anchorKey(typeIdentifier: typeIdentifier, userKey: userKey))
+        let key = anchorKey(typeIdentifier: typeIdentifier, userKey: userKey)
+        if let outboxEpoch { return setOutboxProgress(data, forKey: key, epoch: outboxEpoch) }
+        defaults.set(data, forKey: key)
         return true
     }
 
@@ -77,7 +79,6 @@ extension OpenWearablesHealthSDK {
             syncAll(fullExport: false, trigger: .start, completion: { completion(true) })
         } else {
             logMessage("Full export")
-            isInitialSyncInProgress = true
             syncAll(fullExport: true, trigger: .start, completion: { completion(true) })
         }
     }

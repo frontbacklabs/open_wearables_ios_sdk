@@ -225,50 +225,67 @@ extension OpenWearablesHealthSDK {
     }
     
     // MARK: - Handle successful upload
-    internal func handleSuccessfulUpload(itemPath: String, anchorPath: String?, wasFullExport: Bool) {
+    /// True permits the delegate to remove the payload. A 2xx with an
+    /// unsaved anchor must keep all three files eligible for legacy replay.
+    internal func handleSuccessfulUpload(itemPath: String, anchorPath: String?, epoch: Int? = nil) -> Bool {
         guard let itemData = try? Data(contentsOf: URL(fileURLWithPath: itemPath)),
               let item = try? JSONDecoder().decode(OutboxItem.self, from: itemData) else {
             logMessage("Failed to read item for anchor saving")
-            return
+            return false
+        }
+        let fullExport = item.wasFullExport ?? false
+        let anchorFile = anchorPath.flatMap { $0.isEmpty ? nil : $0 } ?? item.anchorPath
+        let expectedEpoch = epoch ?? currentSessionEpoch()
+        func currentSession() -> Bool {
+            OpenWearablesHealthSdkKeychain.hasSession() && item.userKey == userKey() && currentSessionEpoch() == expectedEpoch
         }
         
         // signOut() clears credentials and the outbox asynchronously relative to
         // background-session callbacks. Do not persist anchors or fullDone for a
         // user who is gone, or for an item that belongs to a previous session.
-        guard OpenWearablesHealthSdkKeychain.hasSession(), item.userKey == userKey() else {
-            if let anchorPath = anchorPath, !anchorPath.isEmpty {
-                try? FileManager.default.removeItem(atPath: anchorPath)
+        guard currentSession() else {
+            if let anchorFile, !anchorFile.isEmpty {
+                try? FileManager.default.removeItem(atPath: anchorFile)
             }
             try? FileManager.default.removeItem(atPath: itemPath)
-            return
+            return true
         }
         
-        if let anchorPath = anchorPath, !anchorPath.isEmpty {
+        if let anchorFile, !anchorFile.isEmpty {
+            guard let data = try? Data(contentsOf: URL(fileURLWithPath: anchorFile)), !data.isEmpty else { return false }
+            let anchors: [String: Data]
             if item.typeIdentifier == "combined" {
-                if let anchorData = try? Data(contentsOf: URL(fileURLWithPath: anchorPath)),
-                   let anchorsDict = try? NSKeyedUnarchiver.unarchivedObject(ofClasses: [NSDictionary.self, NSString.self, NSData.self], from: anchorData) as? [String: Data] {
-                    for (typeId, anchorData) in anchorsDict {
-                        saveAnchorData(anchorData, typeIdentifier: typeId, userKey: item.userKey)
-                    }
-                    logMessage("Saved anchors for \(anchorsDict.count) types")
-                }
+                guard let decoded = try? NSKeyedUnarchiver.unarchivedObject(
+                    ofClasses: [NSDictionary.self, NSString.self, NSData.self], from: data
+                ) as? [String: Data], !decoded.isEmpty,
+                    decoded.allSatisfy({ !$0.key.isEmpty && !$0.value.isEmpty }) else { return false }
+                anchors = decoded
             } else {
-                if let anchorData = try? Data(contentsOf: URL(fileURLWithPath: anchorPath)) {
-                    saveAnchorData(anchorData, typeIdentifier: item.typeIdentifier, userKey: item.userKey)
+                anchors = [item.typeIdentifier: data]
+            }
+            // A retry after partial success writes the same acknowledged
+            // cursors. Keep the complete archive until every write succeeds.
+            for (type, anchor) in anchors {
+                guard currentSession(),
+                      saveAnchorData(anchor, typeIdentifier: type, userKey: item.userKey, outboxEpoch: expectedEpoch) else {
+                    return false
                 }
             }
-            
-            try? FileManager.default.removeItem(atPath: anchorPath)
+        } else if fullExport {
+            return false
         }
         
-        if wasFullExport {
+        guard currentSession() else { return false }
+        if fullExport {
             let fullDoneKey = "fullDone.\(item.userKey)"
-            defaults.set(true, forKey: fullDoneKey)
+            guard setOutboxProgress(true, forKey: fullDoneKey, epoch: expectedEpoch) else { return false }
             defaults.synchronize()
             logMessage("Marked full export complete")
         }
         
-        try? FileManager.default.removeItem(atPath: itemPath)
+        guard (try? FileManager.default.removeItem(atPath: itemPath)) != nil else { return false }
+        if let anchorFile, !anchorFile.isEmpty { try? FileManager.default.removeItem(atPath: anchorFile) }
+        return true
     }
 
     // MARK: - Clear outbox
@@ -322,7 +339,7 @@ extension OpenWearablesHealthSDK {
             return nil
         }
 
-        if age > Self.outboxMaxItemAge {
+        if age > Self.outboxMaxItemAge || item.userKey != userKey() {
             logMessage("Outbox: dropping stale item (\(Int(age / 3600))h old)")
             try? FileManager.default.removeItem(at: payloadURL)
             if let anchorPath = item.anchorPath {
@@ -371,6 +388,7 @@ extension OpenWearablesHealthSDK {
     /// - only one retry pass can run at a time,
     /// - items already enqueued in the background session are not enqueued again.
     internal func retryOutboxIfPossible() {
+        let epoch = currentSessionEpoch()
         guard let endpoint = self.syncEndpoint, let credential = self.authCredential else { return }
         
         if deferOutboxRetryIfSyncInProgress() {
@@ -396,14 +414,14 @@ extension OpenWearablesHealthSDK {
                 self?.finishOutboxRetryPass()
                 return
             }
-            self.retryOutboxPass(endpoint: endpoint, credential: preparedCredential)
+            self.retryOutboxPass(endpoint: endpoint, credential: preparedCredential, epoch: epoch)
         }
     }
     
-    private func retryOutboxPass(endpoint: URL, credential: String) {
+    private func retryOutboxPass(endpoint: URL, credential: String, epoch: Int) {
         // The refresh before this pass is asynchronous. If the session ended or was
         // replaced while it ran, there is nothing safe to replay under this endpoint.
-        guard self.syncEndpoint == endpoint, self.authCredential != nil else {
+        guard currentSessionEpoch() == epoch, self.syncEndpoint == endpoint, self.authCredential != nil else {
             finishOutboxRetryPass()
             return
         }
@@ -434,6 +452,7 @@ extension OpenWearablesHealthSDK {
             
             var enqueued = 0
             for itemURL in itemFiles {
+                guard self.currentSessionEpoch() == epoch else { return }
                 guard let candidate = self.outboxRetryCandidate(for: itemURL) else { continue }
                 if inFlightPayloadPaths.contains(candidate.payloadURL.path) { continue }
                 
@@ -446,7 +465,7 @@ extension OpenWearablesHealthSDK {
                 )
                 
                 let task = self.session.uploadTask(with: req, fromFile: candidate.payloadURL)
-                task.taskDescription = [candidate.itemURL.path, candidate.payloadURL.path, candidate.item.anchorPath ?? "", "\(self.currentSessionEpoch())"].joined(separator: "|")
+                task.taskDescription = [candidate.itemURL.path, candidate.payloadURL.path, candidate.item.anchorPath ?? "", "\(epoch)"].joined(separator: "|")
                 task.resume()
                 enqueued += 1
             }

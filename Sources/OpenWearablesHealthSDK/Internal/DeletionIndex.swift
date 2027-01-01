@@ -152,12 +152,13 @@ internal struct DeletionIndexState: Codable, Equatable {
     }
 
     /// Progress kept for `ids`; checked days count only for the deletions they were checked for.
-    func progress(for ids: Set<UUID>) -> DeletionProgress {
-        let key = DeletionProgress.key(ids)
+    func progress(for ids: Set<UUID>, key: UInt64? = nil) -> DeletionProgress {
+        let key = key ?? DeletionProgress.key(ids)
         guard var progress = progress, progress.accounted <= ids.count else { return DeletionProgress(pendingKey: key) }
         if progress.pendingKey != key {
             progress.pendingKey = key
             progress.checkedDays = []
+            progress.replacedIDs?.formIntersection(ids)
         }
         return progress
     }
@@ -175,6 +176,9 @@ internal struct DeletionProgress: Codable, Equatable {
     var accounted = 0
     var checkedDays: Set<Int> = []
     var pendingKey: UInt64
+    /// Candidate IDs on successfully replaced days, captured before replacing
+    /// the old filters. A clean check never provides this evidence.
+    var replacedIDs: Set<UUID>?
 
     static func key(_ ids: Set<UUID>) -> UInt64 {
         ids.reduce(UInt64(ids.count)) { $0 ^ DayBloom.hashes($1).0 }
@@ -195,6 +199,9 @@ internal final class DeletionIndexStore {
     private var states: [String: DeletionIndexState] = [:]
     private var dirty: Set<String> = []
     private var pending: [String: Set<UUID>]?
+    // Compute fingerprints alongside pending file I/O. Maintenance can then
+    // resume bulk progress without walking every pending UUID on each pass.
+    private var pendingKeys: [String: UInt64] = [:]
     private var pendingUnsaved = false
     /// After `clear()` a late callback must not write the files back.
     private var closed = false
@@ -278,6 +285,7 @@ internal final class DeletionIndexStore {
             }
         }
         pending = loaded
+        pendingKeys = loaded.mapValues(DeletionProgress.key)
         return loaded
     }
 
@@ -298,6 +306,7 @@ internal final class DeletionIndexStore {
         lock.lock(); defer { lock.unlock() }
         var value = loadedPending()
         value[typeIdentifier, default: []].formUnion(ids)
+        pendingKeys[typeIdentifier] = DeletionProgress.key(value[typeIdentifier] ?? [])
         return savePending(value)
     }
 
@@ -306,7 +315,30 @@ internal final class DeletionIndexStore {
         lock.lock(); defer { lock.unlock() }
         var value = loadedPending()
         value[typeIdentifier]?.subtract(ids)
+        pendingKeys[typeIdentifier] = value[typeIdentifier].map(DeletionProgress.key)
         savePending(value)
+    }
+
+    func pendingBatch(_ type: String) -> (ids: Set<UUID>, key: UInt64)? {
+        lock.lock(); defer { lock.unlock() }
+        guard let ids = loadedPending()[type], !ids.isEmpty, let key = pendingKeys[type] else { return nil }
+        return (ids, key)
+    }
+
+    /// Only settle the exact batch that was checked. A newly reported deletion
+    /// must survive even if it arrived while a replacement was in flight.
+    func settlePending(_ type: String, key: UInt64) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        var value = loadedPending()
+        guard !closed, !dirty.contains(type), pendingKeys[type] == key else { return false }
+        let previous = value
+        value[type] = nil
+        guard savePending(value) else {
+            pending = previous
+            return false
+        }
+        pendingKeys[type] = nil
+        return true
     }
 
     /// Writes deletions held only in memory; false while they still can't be saved.
@@ -332,6 +364,7 @@ internal final class DeletionIndexStore {
         states.removeAll()
         dirty.removeAll()
         pending = nil
+        pendingKeys.removeAll()
         closed = true
         try? FileManager.default.removeItem(at: directory)
     }
