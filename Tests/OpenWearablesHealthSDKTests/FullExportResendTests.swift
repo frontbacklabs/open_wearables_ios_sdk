@@ -12,10 +12,17 @@ final class FullExportResendTests: XCTestCase {
         private let lock = NSLock()
         private var samples: [String: [HKSample]] = [:]
         private var anchorValues: [Data: Int] = [:]
+        var onWindowRead: (() -> Void)?
+        var anchoredOverride: ((HKQueryAnchor?, Int) -> HKQueryAnchor?)?
 
         func add(_ new: [HKSample], to type: HKSampleType) {
             lock.lock(); defer { lock.unlock() }
             samples[type.identifier, default: []] += new
+        }
+
+        func remove(_ sample: HKSample) {
+            lock.lock(); defer { lock.unlock() }
+            samples[sample.sampleType.identifier]?.removeAll { $0.uuid == sample.uuid }
         }
 
         func index() -> [String: HKSample] {
@@ -25,6 +32,12 @@ final class FullExportResendTests: XCTestCase {
             return out
         }
 
+
+        func samplesStarting(type: HKSampleType, from start: Date, to end: Date) -> [HKSample] {
+            onWindowRead?()
+            lock.lock(); defer { lock.unlock() }
+            return (samples[type.identifier] ?? []).filter { $0.startDate >= start && $0.startDate < end }
+        }
 
         func newestFirst(type: HKSampleType, start: Date?, olderThan: Date?, limit: Int) -> [HKSample] {
             lock.lock(); defer { lock.unlock() }
@@ -38,6 +51,7 @@ final class FullExportResendTests: XCTestCase {
 
         func anchored(type: HKSampleType, start: Date?, anchor: HKQueryAnchor?, limit: Int)
             -> (samples: [HKSample], newAnchor: HKQueryAnchor?) {
+            if let anchoredOverride { return ([], anchoredOverride(anchor, limit)) }
             lock.lock(); defer { lock.unlock() }
             let all = samples[type.identifier] ?? []
             var index = anchor.map(value(of:)) ?? 0
@@ -120,9 +134,10 @@ final class FullExportResendTests: XCTestCase {
             if let failAfter, served > failAfter { return .failure(URLError(.networkConnectionLost)) }
             return .status(200)
         }
-        var finished = false
-        sdk.syncAll(fullExport: false, trigger: .restore) { finished = true }
-        XCTAssertTrue(waitUntil(timeout: 120) { finished })
+        let finished = expectation(description: "sync finishes once")
+        finished.assertForOverFulfill = true
+        sdk.syncAll(fullExport: false, trigger: .restore) { finished.fulfill() }
+        wait(for: [finished], timeout: 120)
 
         let recorded = StubURLProtocol.recorded(matching: "/sync")
         let okCount = failAfter.map { min($0, recorded.count) } ?? recorded.count
@@ -168,6 +183,116 @@ final class FullExportResendTests: XCTestCase {
 
     private func describe(_ label: String, _ s: RunStats) {
         print("FRO6571 \(label): \(s.batches) batches, \(s.records) records, \(s.alreadyAcked) already acknowledged, \(s.repeatedInRun) repeated within the run")
+    }
+
+    func testBlockedPendingFilePausesEmptyExportUntilHeadAnchorCanBeSaved() {
+        withIsolatedSDK { sdk, _ in
+            let store = FakeHealthStore()
+            install(store, on: sdk, types: [steps])
+            defer { uninstall(sdk) }
+            let index = sdk.deletionStore()
+            let blocked = index.directory.appendingPathComponent("pending.json")
+            XCTAssertNotNil(try? FileManager.default.createDirectory(at: blocked, withIntermediateDirectories: true))
+            XCTAssertFalse(index.addPending(steps.identifier, ids: [UUID()]))
+            var acked = Set<String>()
+            _ = run(sdk, acked: &acked)
+            XCTAssertFalse(sdk.defaults.bool(forKey: sdk.fullDoneKey()))
+            XCTAssertTrue(sdk.shouldSyncType(steps.identifier))
+            XCTAssertNil(sdk.loadAnchor(for: steps))
+            XCTAssertFalse(sdk.isSyncingVisible)
+
+            XCTAssertNotNil(try? FileManager.default.removeItem(at: blocked))
+            _ = run(sdk, acked: &acked)
+            XCTAssertTrue(sdk.defaults.bool(forKey: sdk.fullDoneKey()))
+            XCTAssertNotNil(sdk.loadAnchor(for: steps))
+            XCTAssertEqual(index.unsavedPendingCount(), 0)
+        }
+    }
+
+    func testCaptureOverrideStartsAtResumedHeadThenIncrementalUsesCapturedAnchor() {
+        withIsolatedSDK { sdk, _ in
+            let store = FakeHealthStore()
+            install(store, on: sdk, types: [steps])
+            defer { uninstall(sdk) }
+            _ = sdk.startNewSyncState(fullExport: true, types: [steps])
+            let prior = HKQueryAnchor(fromValue: 7)
+            let captured = HKQueryAnchor(fromValue: 8)
+            let data = try? NSKeyedArchiver.archivedData(withRootObject: prior, requiringSecureCoding: true)
+            sdk.updateTypeProgress(typeIdentifier: steps.identifier, sentInChunk: 1,
+                                   isComplete: false, anchorData: data, olderThan: .distantPast)
+            var limits: [Int] = []
+            store.anchoredOverride = { anchor, limit in
+                limits.append(limit)
+                XCTAssertEqual(anchor, limits.count < 3 ? prior : captured)
+                // No usable head anchor forces fallback capture on the first run.
+                return limits.count == 1 ? nil : captured
+            }
+            var acked = Set<String>()
+            _ = run(sdk, acked: &acked)
+            XCTAssertEqual(sdk.loadAnchor(for: steps), captured)
+            _ = run(sdk, acked: &acked)
+            XCTAssertEqual(limits, [1000, 10000, 2000])
+        }
+    }
+
+    func testCoveredDeletionResendsDayUsingOnlyOverriddenQueries() {
+        withIsolatedSDK { sdk, _ in
+            let store = FakeHealthStore()
+            install(store, on: sdk, types: [steps])
+            defer { uninstall(sdk) }
+            let index = sdk.deletionStore()
+            let deleted = UUID()
+            let today = DeletionDay.number(Date())
+            let target = sdk.deletionTargetDay()
+            index.update(steps.identifier, targetDay: target) { state in
+                state.frontierDay = target
+                state.replaceDay(today, ids: [deleted], today: today)
+            }
+            XCTAssertTrue(index.addPending(steps.identifier, ids: [deleted]))
+            let changes = expectation(description: "maintenance checks changes from the drained anchor")
+            store.anchoredOverride = { anchor, limit in
+                if limit == .max {
+                    XCTAssertNotNil(anchor)
+                    changes.fulfill()
+                }
+                return HKQueryAnchor(fromValue: 1)
+            }
+            var acked = Set<String>()
+            XCTAssertEqual(run(sdk, acked: &acked).batches, 1)
+            wait(for: [changes], timeout: 1)
+            let payload = StubURLProtocol.recorded(matching: "/sync").first?.json?["data"] as? [String: Any]
+            let ranges = payload?["replaceRanges"] as? [[String: String]]
+            XCTAssertEqual(ranges?.first?["type"], steps.identifier)
+            XCTAssertTrue(index.pendingDeletions().isEmpty)
+        }
+    }
+
+    func testDeletionDuringFirstUploadHasNoDayToResendAfterInitialBuild() {
+        withIsolatedSDK { sdk, _ in
+            let store = FakeHealthStore()
+            let sample = samples(steps, count: 1, every: 1, endingAt: Date().addingTimeInterval(-72 * 3600),
+                                 unit: .count(), value: 1)[0]
+            store.add([sample], to: steps)
+            install(store, on: sdk, types: [steps])
+            defer { uninstall(sdk) }
+            let index = sdk.deletionStore()
+            let id = steps.identifier
+            var acked = Set<String>()
+            _ = run(sdk, acked: &acked, onFirstBatch: {
+                store.remove(sample)
+                XCTAssertTrue(index.addPending(id, ids: [sample.uuid]))
+            })
+            XCTAssertTrue(acked.contains(sample.uuid.uuidString))
+            let built = DeletionIndexStore(directory: index.directory)
+            let state = built.state(id, targetDay: sdk.deletionTargetDay())
+            XCTAssertTrue(state.isReady)
+            XCTAssertTrue(state.days(containing: sample.uuid).isEmpty)
+            XCTAssertEqual(built.pendingDeletions()[id], [sample.uuid])
+            // The next pass drops an unmatched UUID once the filters are ready.
+            XCTAssertEqual(run(sdk, acked: &acked).batches, 0)
+            XCTAssertTrue(index.pendingDeletions().isEmpty)
+            XCTAssertTrue(StubURLProtocol.requests(matching: "/logs").isEmpty)
+        }
     }
 
     /// The export is interrupted, then the device keeps recording for days

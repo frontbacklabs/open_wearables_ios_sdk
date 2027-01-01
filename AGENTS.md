@@ -72,7 +72,9 @@ helper, or partial coverage is not an equivalent implementation.
    The disconnect may use its prepared credential after local sign-out, but
    must not block local cleanup, resurrect credentials, or trigger
    reauthentication for a session being ended. Keep it outside sync-upload
-   cancellation. Upstream already reports disconnects, but using the existing
+   cancellation. Start the disconnect before cleanup and clear the signed-in
+   user's deletion index before clearing Keychain, without waiting for a sync
+   or its maintenance to finish. Upstream already reports disconnects, but using the existing
    credential without preflight can leave the backend connection looking active
    when that credential has expired. Regression: `SignOutDisconnectTests`.
    Candidate for upstreaming.
@@ -99,7 +101,7 @@ helper, or partial coverage is not an equivalent implementation.
    Default to off; persist the preference for cold background launches and
    leave it alone when `configure` omits the argument.
    [SyncLogging.swift](Sources/OpenWearablesHealthSDK/Internal/SyncLogging.swift)
-   (`sendSyncEndLog`, `sendTypeEndLog`, `postSyncLog`) gates remote delivery
+   (`sendSyncStartLog`, `sendTypeEndLog`, `sendDeletionsNotFoundLog`, `sendLogRequest`) gates remote delivery
    and rechecks opt-in after async refresh; skipped sends with a completion
    still complete. Preserve local `onLog`/console diagnostics and the
    [README.md](README.md) example. Upstream would resume unsolicited `/logs`
@@ -115,10 +117,17 @@ helper, or partial coverage is not an equivalent implementation.
    to `syncStartDate()`. Divide the round budget across both channels, and
    don't persist a type as complete until both channels drain and the
    drained head-stream anchor is persisted. Keep generation checks and
-   persist progress for
-   sample-bearing batches only after a successful upload, including the head
+   persist progress for sample-bearing batches only after a successful upload,
+   calling `recordSyncedSamples` once per result before branching on
+   `isIncremental`. Both paths carry their anchor, including the head
    anchor in `pendingAnchorData` via
    [Session.swift](Sources/OpenWearablesHealthSDK/Internal/Session.swift).
+   If pending deletions cannot be saved, `updateTypeProgress` and
+   [Anchors.swift](Sources/OpenWearablesHealthSDK/Internal/Anchors.swift)'s
+   `saveAnchorData` must report the blocked write. Pause the round before
+   advancing completion in memory or on disk. Upstream can mark a type done
+   with a stale or missing anchor and force a full reread on the next sync.
+   Regression in `DeletionIndexTests` and `FullExportResendTests`.
    Preserve this alongside upstream workout routes and request attribution.
    Reverting to history-only export delays fresh data for days on large
    histories; losing the bounds or budget can fetch out-of-range data or
@@ -138,7 +147,11 @@ helper, or partial coverage is not an equivalent implementation.
    fix can resend the last history chunk or newest incremental samples every
    round, including after a pause and resume. Preserve the
    [HealthSampleQuerying.swift](Sources/OpenWearablesHealthSDK/Internal/HealthSampleQuerying.swift)
-   / `sampleQueryOverride` seam that exercises both queries without HealthKit.
+   / `sampleQueryOverride` seam for both queries and deletion maintenance
+   reads in [Deletions.swift](Sources/OpenWearablesHealthSDK/Internal/Deletions.swift).
+   Pass both the existing head cursor and the same deletion store through
+   `captureAnchorStep` so fallback capture avoids rereading history and late
+   callbacks cannot move deletions to another session.
    Regression: `CrawlCursorTests` and `FullExportResendTests`.
    Candidate for upstreaming.
 7. **Resume sync rounds off the main thread.** Keep `syncContinuationQueue`
@@ -146,7 +159,10 @@ helper, or partial coverage is not an equivalent implementation.
    and the completion hop in `uploadCombinedPayload` in
    [Outbox.swift](Sources/OpenWearablesHealthSDK/Internal/Outbox.swift),
    including error and reactive-retry paths. Keep it serial so progress writes
-   and rounds stay ordered. Never wait synchronously on this queue from main:
+   and rounds stay ordered. Dispatch post-round flushing and deletion
+   maintenance asynchronously even when a resumed session is already drained.
+   In `collectAllData`, funnel cancellation and normal completion through
+   `finishSync` once so the deferred outbox retry runs. Never wait synchronously on this queue from main:
    the round loop can synchronously read UIKit state on main. Callers of
    `resumeSync` and `syncAll` must hop to main for UI work. Upstream delivery
    would put post-upload file I/O back on main and drop frames while syncing.

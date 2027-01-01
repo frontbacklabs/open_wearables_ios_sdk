@@ -78,8 +78,14 @@ extension OpenWearablesHealthSDK {
         return state
     }
     
-    internal func updateTypeProgress(typeIdentifier: String, sentInChunk: Int, isComplete: Bool, anchorData: Data?, olderThan: Date? = nil) {
-        guard var state = loadSyncState() else { return }
+    /// A blocked anchor must leave both the completion flag and the resume cursors at the last safe page.
+    @discardableResult
+    internal func updateTypeProgress(typeIdentifier: String, sentInChunk: Int, isComplete: Bool, anchorData: Data?, olderThan: Date? = nil) -> Bool {
+        guard var state = loadSyncState() else { return false }
+        // A previous page's pending anchor cannot stand in for a newly drained head.
+        if isComplete && state.fullExport && !state.completedTypes.contains(typeIdentifier) && anchorData == nil {
+            return false
+        }
         
         var progress = state.typeProgress[typeIdentifier] ?? TypeSyncProgress(
             typeIdentifier: typeIdentifier,
@@ -89,11 +95,19 @@ extension OpenWearablesHealthSDK {
             pendingOlderThan: nil
         )
         
+        if isComplete {
+            if let anchor = anchorData ?? progress.pendingAnchorData,
+               !saveAnchorData(anchor, typeIdentifier: typeIdentifier, userKey: state.userKey) {
+                return false
+            }
+            state.completedTypes.insert(typeIdentifier)
+        } else if anchorData != nil && !deletionStore().savePendingIfUnsaved() {
+            return false
+        }
+
         progress.sentCount += sentInChunk
         progress.isComplete = isComplete
-        if let anchorData = anchorData {
-            progress.pendingAnchorData = anchorData
-        }
+        progress.pendingAnchorData = anchorData ?? progress.pendingAnchorData
         if let olderThan = olderThan {
             progress.pendingOlderThan = olderThan
         }
@@ -101,14 +115,8 @@ extension OpenWearablesHealthSDK {
         state.typeProgress[typeIdentifier] = progress
         state.totalSentCount += sentInChunk
         
-        if isComplete {
-            state.completedTypes.insert(typeIdentifier)
-            if let anchorData = progress.pendingAnchorData {
-                saveAnchorData(anchorData, typeIdentifier: typeIdentifier, userKey: state.userKey)
-            }
-        }
-        
         saveSyncState(state)
+        return true
     }
     
     internal func updateCurrentTypeIndex(_ index: Int) {

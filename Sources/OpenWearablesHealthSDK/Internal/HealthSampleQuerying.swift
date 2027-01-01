@@ -1,7 +1,7 @@
 import Foundation
 import HealthKit
 
-/// The three HealthKit reads the sync loop makes, so tests can drive whole
+/// HealthKit reads for sync rounds and deletion maintenance, so tests can drive whole
 /// sync runs against an in-memory sample store (`sampleQueryOverride`).
 internal protocol HealthSampleQuerying: AnyObject {
     /// Newest-first by end date: samples ending at or after `start` and
@@ -10,4 +10,6 @@ internal protocol HealthSampleQuerying: AnyObject {
     /// The next anchored page after `anchor` for samples ending at or after `start`.
     func anchored(type: HKSampleType, start: Date?, anchor: HKQueryAnchor?, limit: Int)
         -> (samples: [HKSample], newAnchor: HKQueryAnchor?)
+    /// Deletion maintenance uses strict start dates, independent of the crawl's end-date order.
+    func samplesStarting(type: HKSampleType, from start: Date, to end: Date) -> [HKSample]
 }

@@ -1,3 +1,4 @@
+import HealthKit
 import XCTest
 @testable import OpenWearablesHealthSDK
 
@@ -121,6 +122,71 @@ final class OutboxRetryTests: XCTestCase {
             sdk.retryOutboxIfPossible()
 
             XCTAssertFalse(waitUntil(timeout: 1) { !leftover.itemExists })
+        }
+    }
+
+    func testCancelledMaintenanceReleasesSyncOnceAndRunsDeferredRetry() {
+        withIsolatedSDK { sdk, directory in
+            let oldTypes = sdk.trackedTypes
+            let oldQueries = sdk.sampleQueryOverride
+            let type = HKQuantityType(.stepCount)
+            sdk.trackedTypes = [type]
+            let store = FullExportResendTests.FakeHealthStore()
+            sdk.sampleQueryOverride = store
+            defer {
+                sdk.resetAllAnchors()
+                sdk.trackedTypes = oldTypes
+                sdk.sampleQueryOverride = oldQueries
+            }
+            sdk.resetAllAnchors()
+            // A resumed run with all types already drained reaches maintenance synchronously.
+            _ = sdk.startNewSyncState(fullExport: true, types: [type])
+            let anchor = try? NSKeyedArchiver.archivedData(withRootObject: HKQueryAnchor(fromValue: 1), requiringSecureCoding: true)
+            sdk.updateTypeProgress(typeIdentifier: type.identifier, sentInChunk: 1, isComplete: true, anchorData: anchor)
+            let leftover = writeLeftover(in: directory, withPayload: true, age: 8 * 24 * 3600)
+            let reading = expectation(description: "maintenance runs off main")
+            let finished = expectation(description: "sync finishes once")
+            finished.assertForOverFulfill = true
+            store.onWindowRead = {
+                XCTAssertFalse(Thread.isMainThread)
+                sdk.retryOutboxIfPossible()
+                XCTAssertTrue(sdk.retryOutboxAfterSync)
+                XCTAssertTrue(leftover.itemExists)
+                sdk.cancelSync()
+                reading.fulfill()
+            }
+            sdk.syncAll(fullExport: true, trigger: .restore) {
+                XCTAssertFalse(Thread.isMainThread)
+                XCTAssertFalse(sdk.isSyncingVisible)
+                XCTAssertFalse(sdk.retryOutboxAfterSync)
+                finished.fulfill()
+            }
+            wait(for: [reading, finished], timeout: 10)
+            XCTAssertFalse(leftover.itemExists)
+            XCTAssertFalse(sdk.defaults.bool(forKey: sdk.fullDoneKey()))
+            XCTAssertNotNil(sdk.loadSyncState())
+            XCTAssertNil(sdk.fullSyncStartTime)
+
+            // With an already built index, even maintenance has no asynchronous reads to move it off main.
+            store.onWindowRead = nil
+            let target = sdk.deletionTargetDay()
+            sdk.deletionStore().update(type.identifier, targetDay: target) { $0.frontierDay = target }
+            let maintained = expectation(description: "ready index checked off main")
+            sdk.onLog = { message in
+                if message.hasPrefix("Deletion index:") {
+                    XCTAssertFalse(Thread.isMainThread)
+                    maintained.fulfill()
+                }
+            }
+            let resumed = expectation(description: "resumed sync finishes once")
+            resumed.assertForOverFulfill = true
+            sdk.syncAll(fullExport: true, trigger: .restore) {
+                XCTAssertFalse(Thread.isMainThread)
+                resumed.fulfill()
+            }
+            wait(for: [maintained, resumed], timeout: 10)
+            XCTAssertTrue(sdk.defaults.bool(forKey: sdk.fullDoneKey()))
+            XCTAssertNil(sdk.loadSyncState())
         }
     }
 
