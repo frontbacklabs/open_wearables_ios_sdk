@@ -7,6 +7,170 @@ import XCTest
 /// sending the same item twice. See issue #34.
 final class OutboxRetryTests: XCTestCase {
 
+    private func encodedAnchor(_ value: Int) -> Data {
+        try! NSKeyedArchiver.archivedData(withRootObject: HKQueryAnchor(fromValue: value), requiringSecureCoding: true)
+    }
+
+    private func archive(_ values: [String: Data]) -> Data {
+        try! NSKeyedArchiver.archivedData(withRootObject: values, requiringSecureCoding: true)
+    }
+
+    private func legacyTask(_ sdk: OpenWearablesHealthSDK, _ leftover: Leftover, anchor: URL?,
+                            status: Int = 200, epoch: Int? = nil) -> URLSessionTask {
+        StubURLProtocol.install { _ in .status(status) }
+        let received = expectation(description: "legacy response")
+        let task = sdk.foregroundSession.dataTask(with: sdk.syncEndpoint!) { _, _, _ in received.fulfill() }
+        task.taskDescription = [leftover.item.path, leftover.payload.path, anchor?.path ?? "",
+                                "\(epoch ?? sdk.currentSessionEpoch())"].joined(separator: "|")
+        task.resume()
+        wait(for: [received], timeout: 5)
+        return task
+    }
+
+    func testAcceptedInvalidAnchorsRetireWithoutAdvancingAndCannotRetry() {
+        withIsolatedSDK(userId: UUID().uuidString) { sdk, directory in
+            withStubbedOutboxSession(sdk) {
+                let first = sdk.anchorKey(typeIdentifier: "first", userKey: sdk.userKey())
+                let second = sdk.anchorKey(typeIdentifier: "second", userKey: sdk.userKey())
+                let done = sdk.fullDoneKey()
+                let bad = Data([8, 7, 6])
+                let mixed = archive(["first": encodedAnchor(3), "second": bad])
+                for type in ["first", "combined"] {
+                    var cases: [Data?] = [nil, nil, Data(), bad]
+                    if type == "combined" { cases += [archive([:]), mixed, archive(["first": Data()])] }
+                    for (index, bytes) in cases.enumerated() {
+                        let leftover = writeLeftover(in: directory, withPayload: true, age: 60)
+                        let file = index == 0 ? nil : directory.appendingPathComponent(UUID().uuidString)
+                        if let bytes, let file { try! bytes.write(to: file) }
+                        let item = OpenWearablesHealthSDK.OutboxItem(typeIdentifier: type, userKey: sdk.userKey(),
+                            payloadPath: leftover.payload.path, anchorPath: file?.path, wasFullExport: true)
+                        try! JSONEncoder().encode(item).write(to: leftover.item)
+                        try! FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(-60)],
+                                                               ofItemAtPath: leftover.item.path)
+                        let task = legacyTask(sdk, leftover, anchor: file)
+                        sdk.urlSession(sdk.foregroundSession, task: task, didCompleteWithError: nil)
+                        XCTAssertFalse(leftover.itemExists || leftover.payloadExists, "\(type) case \(index)")
+                        if let file { XCTAssertFalse(FileManager.default.fileExists(atPath: file.path)) }
+                        XCTAssertFalse(sdk.defaults.bool(forKey: done))
+                        XCTAssertNil(sdk.defaults.data(forKey: first))
+                        XCTAssertNil(sdk.defaults.data(forKey: second))
+                        for key in [first, second, done] { sdk.defaults.removeObject(forKey: key) }
+                    }
+                }
+                StubURLProtocol.install { _ in .status(200) }
+                sdk.updateTokens(accessToken: "test-access", refreshToken: nil)
+                sdk.retryOutboxIfPossible()
+                let generation = sdk.beginSyncRun()!
+                sdk.retryOutboxIfPossible()
+                sdk.finishSync(generation: generation)
+                XCTAssertFalse(waitUntil(timeout: 0.2) { !StubURLProtocol.requests.isEmpty })
+            }
+        }
+    }
+
+    func testNonSuccessAndStaleEpochNeverPublishLegacyProgress() {
+        withIsolatedSDK(userId: UUID().uuidString) { sdk, directory in
+            let key = sdk.anchorKey(typeIdentifier: "first", userKey: sdk.userKey())
+            defer {
+                sdk.defaults.removeObject(forKey: key)
+                sdk.defaults.removeObject(forKey: sdk.fullDoneKey())
+            }
+            for (status, stale, keep) in [(503, false, true), (400, false, false), (200, true, false)] {
+                let leftover = writeLeftover(in: directory, withPayload: true, age: 60)
+                let file = directory.appendingPathComponent(UUID().uuidString)
+                try! encodedAnchor(2).write(to: file)
+                let item = OpenWearablesHealthSDK.OutboxItem(typeIdentifier: "first", userKey: sdk.userKey(),
+                    payloadPath: leftover.payload.path, anchorPath: file.path, wasFullExport: true)
+                try! JSONEncoder().encode(item).write(to: leftover.item)
+                let task = legacyTask(sdk, leftover, anchor: file, status: status,
+                                      epoch: sdk.currentSessionEpoch() - (stale ? 1 : 0))
+                sdk.urlSession(sdk.foregroundSession, task: task, didCompleteWithError: nil)
+                XCTAssertEqual(leftover.itemExists, keep)
+                XCTAssertEqual(leftover.payloadExists, keep)
+                XCTAssertEqual(FileManager.default.fileExists(atPath: file.path), keep)
+                XCTAssertNil(sdk.defaults.data(forKey: key))
+                XCTAssertFalse(sdk.defaults.bool(forKey: sdk.fullDoneKey()))
+            }
+        }
+    }
+
+    func testRegularSyncRecoversAfterAcceptedUnusableAnchor() {
+        withIsolatedSDK(userId: UUID().uuidString) { sdk, directory in
+            let previous = sdk.trackedTypes
+            let type = HKQuantityType(.stepCount)
+            let fake = FullExportResendTests.FakeHealthStore()
+            sdk.trackedTypes = [type]
+            sdk.sampleQueryOverride = fake
+            sdk.resetAllAnchors()
+            defer {
+                sdk.resetAllAnchors()
+                sdk.trackedTypes = previous
+                sdk.sampleQueryOverride = nil
+            }
+            let leftover = writeLeftover(in: directory, withPayload: true, age: 60)
+            let item = OpenWearablesHealthSDK.OutboxItem(typeIdentifier: type.identifier, userKey: sdk.userKey(),
+                payloadPath: leftover.payload.path, anchorPath: nil, wasFullExport: true)
+            try! JSONEncoder().encode(item).write(to: leftover.item)
+            let task = legacyTask(sdk, leftover, anchor: nil)
+            sdk.urlSession(sdk.foregroundSession, task: task, didCompleteWithError: nil)
+            XCTAssertFalse(sdk.defaults.bool(forKey: sdk.fullDoneKey()))
+            let now = Date()
+            let sample = HKQuantitySample(type: type, quantity: HKQuantity(unit: .count(), doubleValue: 12),
+                                          start: now, end: now)
+            fake.add([sample], to: type)
+            StubURLProtocol.install { _ in .status(200) }
+            let done = expectation(description: "regular sync")
+            sdk.syncAll(fullExport: false, trigger: .resume) { done.fulfill() }
+            wait(for: [done], timeout: 10)
+            XCTAssertTrue(sdk.defaults.bool(forKey: sdk.fullDoneKey()))
+            XCTAssertNotNil(sdk.loadAnchor(for: type))
+            XCTAssertFalse(StubURLProtocol.requests(matching: "/sync").isEmpty)
+        }
+    }
+
+    func testAcceptedLegacyBatchWaitsForCoveredFilterAndTransientRead() {
+        withIsolatedSDK(userId: UUID().uuidString) { sdk, directory in
+            let original = sdk.readOutboxData
+            let first = sdk.anchorKey(typeIdentifier: "first", userKey: sdk.userKey())
+            let second = sdk.anchorKey(typeIdentifier: "second", userKey: sdk.userKey())
+            let done = sdk.fullDoneKey()
+            defer {
+                sdk.readOutboxData = original
+                for key in [first, second, done] { sdk.defaults.removeObject(forKey: key) }
+            }
+            let leftover = writeLeftover(in: directory, withPayload: true, age: 60)
+            let file = directory.appendingPathComponent("archive")
+            let anchors = ["first": encodedAnchor(1), "second": encodedAnchor(2)]
+            try! archive(anchors).write(to: file)
+            let item = OpenWearablesHealthSDK.OutboxItem(typeIdentifier: "combined", userKey: sdk.userKey(),
+                payloadPath: leftover.payload.path, anchorPath: file.path, wasFullExport: true)
+            try! JSONEncoder().encode(item).write(to: leftover.item)
+            let store = sdk.deletionStore()
+            store.update("second", targetDay: 10) { $0.frontierDay = 10 }
+            let blocked = store.directory.appendingPathComponent("second.plist")
+            try! FileManager.default.createDirectory(at: blocked, withIntermediateDirectories: true)
+            let task = legacyTask(sdk, leftover, anchor: file)
+            for url in [file, leftover.item, nil] {
+                sdk.readOutboxData = { path in
+                    if url == path { throw CocoaError(.fileReadNoPermission) }
+                    return try original(path)
+                }
+                sdk.urlSession(sdk.foregroundSession, task: task, didCompleteWithError: nil)
+                XCTAssertTrue(leftover.itemExists && leftover.payloadExists && FileManager.default.fileExists(atPath: file.path))
+                XCTAssertNil(sdk.defaults.data(forKey: first))
+                XCTAssertNil(sdk.defaults.data(forKey: second))
+                XCTAssertFalse(sdk.defaults.bool(forKey: done))
+            }
+            try! FileManager.default.removeItem(at: blocked)
+            sdk.urlSession(sdk.foregroundSession, task: task, didCompleteWithError: nil)
+            XCTAssertFalse(leftover.itemExists || leftover.payloadExists)
+            XCTAssertEqual(sdk.defaults.data(forKey: first), anchors["first"])
+            XCTAssertEqual(sdk.defaults.data(forKey: second), anchors["second"])
+            XCTAssertTrue(sdk.defaults.bool(forKey: done))
+        }
+    }
+
+
     func testLegacySingleAndCombinedKeepAllFilesUntilAnchorSaveSucceeds() {
         for combined in [false, true] {
             withIsolatedSDK(userId: UUID().uuidString) { sdk, directory in
@@ -17,7 +181,7 @@ final class OutboxRetryTests: XCTestCase {
                 defer { for key in [done, first, second] { sdk.defaults.removeObject(forKey: key) } }
                 let leftover = writeLeftover(in: directory, withPayload: true, age: 60)
                 let file = directory.appendingPathComponent("anchors.bin")
-                let one = Data([1]), two = Data([2])
+                let one = encodedAnchor(1), two = encodedAnchor(2)
                 let data = combined ? try! NSKeyedArchiver.archivedData(
                     withRootObject: ["first": one, "second": two], requiringSecureCoding: true
                 ) : one
@@ -30,12 +194,7 @@ final class OutboxRetryTests: XCTestCase {
                 try! FileManager.default.createDirectory(at: blocked, withIntermediateDirectories: true)
                 XCTAssertFalse(store.addPending("first", ids: [UUID()]))
                 if combined { sdk.defaults.set(one, forKey: first) } // interrupted after the first save
-                StubURLProtocol.install { _ in .status(200) }
-                let received = expectation(description: "stub 2xx")
-                let task = sdk.foregroundSession.dataTask(with: sdk.syncEndpoint!) { _, _, _ in received.fulfill() }
-                task.taskDescription = [leftover.item.path, leftover.payload.path, file.path, "\(sdk.currentSessionEpoch())"].joined(separator: "|")
-                task.resume()
-                wait(for: [received], timeout: 3)
+                let task = legacyTask(sdk, leftover, anchor: file)
                 func complete() {
                     sdk.urlSession(sdk.foregroundSession, task: task, didCompleteWithError: nil)
                 }

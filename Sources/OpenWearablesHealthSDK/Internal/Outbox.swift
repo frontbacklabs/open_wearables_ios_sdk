@@ -225,67 +225,79 @@ extension OpenWearablesHealthSDK {
     }
     
     // MARK: - Handle successful upload
-    /// True permits the delegate to remove the payload. A 2xx with an
-    /// unsaved anchor must keep all three files eligible for legacy replay.
+    /// Missing metadata cannot improve on a later 2xx. Protection and other
+    /// I/O errors can, and must preserve every file needed by preflight.
+    private func legacyData(at url: URL) throws -> Data? {
+        do {
+            return try readOutboxData(url)
+        } catch CocoaError.fileReadNoSuchFile, CocoaError.fileNoSuchFile {
+            return nil
+        }
+    }
+
+    private func decodedAnchors(_ data: Data, type: String) -> [String: Data]? {
+        guard !data.isEmpty else { return nil }
+        let anchors: [String: Data]
+        if type == "combined" {
+            guard let decoded = try? NSKeyedUnarchiver.unarchivedObject(
+                ofClasses: [NSDictionary.self, NSString.self, NSData.self], from: data
+            ) as? [String: Data], !decoded.isEmpty else { return nil }
+            anchors = decoded
+        } else {
+            anchors = [type: data]
+        }
+        for (identifier, bytes) in anchors {
+            guard !identifier.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  identifier != "combined", !bytes.isEmpty,
+                  (try? NSKeyedUnarchiver.unarchivedObject(ofClass: HKQueryAnchor.self, from: bytes)) != nil
+            else { return nil }
+        }
+        return anchors
+    }
+
+    /// True lets the delegate retire the payload. Remove the retry marker
+    /// first so a duplicate callback can never reapply an old cursor.
     internal func handleSuccessfulUpload(itemPath: String, anchorPath: String?, epoch: Int? = nil) -> Bool {
-        guard let itemData = try? Data(contentsOf: URL(fileURLWithPath: itemPath)),
-              let item = try? JSONDecoder().decode(OutboxItem.self, from: itemData) else {
-            logMessage("Failed to read item for anchor saving")
-            return false
-        }
-        let fullExport = item.wasFullExport ?? false
-        let anchorFile = anchorPath.flatMap { $0.isEmpty ? nil : $0 } ?? item.anchorPath
         let expectedEpoch = epoch ?? currentSessionEpoch()
-        func currentSession() -> Bool {
-            OpenWearablesHealthSdkKeychain.hasSession() && item.userKey == userKey() && currentSessionEpoch() == expectedEpoch
-        }
-        
-        // signOut() clears credentials and the outbox asynchronously relative to
-        // background-session callbacks. Do not persist anchors or fullDone for a
-        // user who is gone, or for an item that belongs to a previous session.
-        guard currentSession() else {
-            if let anchorFile, !anchorFile.isEmpty {
-                try? FileManager.default.removeItem(atPath: anchorFile)
+        var file = anchorPath.flatMap { $0.isEmpty ? nil : $0 }
+        func retire() throws -> Bool {
+            do {
+                try FileManager.default.removeItem(atPath: itemPath)
+            } catch CocoaError.fileNoSuchFile {
+                // Duplicate completion, or the retry marker was already removed.
             }
-            try? FileManager.default.removeItem(atPath: itemPath)
-            return true
-        }
-        
-        if let anchorFile, !anchorFile.isEmpty {
-            guard let data = try? Data(contentsOf: URL(fileURLWithPath: anchorFile)), !data.isEmpty else { return false }
-            let anchors: [String: Data]
-            if item.typeIdentifier == "combined" {
-                guard let decoded = try? NSKeyedUnarchiver.unarchivedObject(
-                    ofClasses: [NSDictionary.self, NSString.self, NSData.self], from: data
-                ) as? [String: Data], !decoded.isEmpty,
-                    decoded.allSatisfy({ !$0.key.isEmpty && !$0.value.isEmpty }) else { return false }
-                anchors = decoded
-            } else {
-                anchors = [item.typeIdentifier: data]
-            }
-            // A retry after partial success writes the same acknowledged
-            // cursors. Keep the complete archive until every write succeeds.
-            for (type, anchor) in anchors {
-                guard currentSession(),
-                      saveAnchorData(anchor, typeIdentifier: type, userKey: item.userKey, outboxEpoch: expectedEpoch) else {
-                    return false
+            if let file, !file.isEmpty {
+                let url = URL(fileURLWithPath: file)
+                if (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true {
+                    try? FileManager.default.removeItem(at: url)
                 }
             }
-        } else if fullExport {
+            return true
+        }
+
+        do {
+            guard let data = try legacyData(at: URL(fileURLWithPath: itemPath)),
+                  let item = try? JSONDecoder().decode(OutboxItem.self, from: data) else {
+                return try retire()
+            }
+            file = file ?? item.anchorPath
+            guard currentSessionEpoch() == expectedEpoch, item.userKey == userKey(),
+                  OpenWearablesHealthSdkKeychain.hasSession(),
+                  let path = file, !path.isEmpty,
+                  let archive = try legacyData(at: URL(fileURLWithPath: path)),
+                  let anchors = decodedAnchors(archive, type: item.typeIdentifier) else {
+                // Stale or permanently unusable. Regular sync owns recovery.
+                return try retire()
+            }
+            guard saveAnchors(anchors, user: item.userKey, epoch: expectedEpoch,
+                              fullExport: item.wasFullExport == true) else {
+                if currentSessionEpoch() != expectedEpoch { return try retire() }
+                return false
+            }
+            return try retire()
+        } catch {
             return false
         }
-        
-        guard currentSession() else { return false }
-        if fullExport {
-            let fullDoneKey = "fullDone.\(item.userKey)"
-            guard setOutboxProgress(true, forKey: fullDoneKey, epoch: expectedEpoch) else { return false }
-            defaults.synchronize()
-            logMessage("Marked full export complete")
-        }
-        
-        guard (try? FileManager.default.removeItem(atPath: itemPath)) != nil else { return false }
-        if let anchorFile, !anchorFile.isEmpty { try? FileManager.default.removeItem(atPath: anchorFile) }
-        return true
     }
 
     // MARK: - Clear outbox
@@ -327,15 +339,19 @@ extension OpenWearablesHealthSDK {
         let age = Date().timeIntervalSince(modifiedAt)
         if age < Self.outboxMinRetryAge { return nil }
 
-        guard let data = try? Data(contentsOf: itemURL),
-              let item = try? JSONDecoder().decode(OutboxItem.self, from: data) else {
+        guard let data = try? readOutboxData(itemURL) else { return nil }
+        guard let item = try? JSONDecoder().decode(OutboxItem.self, from: data) else {
             try? FileManager.default.removeItem(at: itemURL)
             return nil
         }
 
         let payloadURL = URL(fileURLWithPath: item.payloadPath)
-        guard FileManager.default.fileExists(atPath: payloadURL.path) else {
+        do {
+            _ = try FileManager.default.attributesOfItem(atPath: payloadURL.path)
+        } catch CocoaError.fileReadNoSuchFile, CocoaError.fileNoSuchFile {
             try? FileManager.default.removeItem(at: itemURL)
+            return nil
+        } catch {
             return nil
         }
 

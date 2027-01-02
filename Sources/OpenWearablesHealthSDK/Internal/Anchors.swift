@@ -23,14 +23,40 @@ extension OpenWearablesHealthSDK {
 
     /// Held back while reported deletions are only in memory: a saved anchor would never report them again.
     @discardableResult
-    internal func saveAnchorData(_ data: Data, typeIdentifier: String, userKey: String, outboxEpoch: Int? = nil) -> Bool {
-        guard deletionStore().savePendingIfUnsaved() else {
-            logDiagnostic("\(shortTypeName(typeIdentifier)): anchor not saved, deletions are not on disk yet")
+    internal func saveAnchorData(_ data: Data, typeIdentifier: String, userKey: String) -> Bool {
+        saveAnchors([typeIdentifier: data], user: userKey, epoch: currentSessionEpoch(), fullExport: false)
+    }
+
+    /// Validate and persist every dependency before publishing the first
+    /// legacy cursor. Replaying an interrupted archive writes the same values.
+    internal func saveAnchors(_ anchors: [String: Data], user: String, epoch: Int, fullExport: Bool) -> Bool {
+        checkpoint(user: user, types: Set(anchors.keys), epoch: epoch) {
+            var previous: [(String, Data?)] = []
+            for (type, data) in anchors {
+                let key = anchorKey(typeIdentifier: type, userKey: user)
+                previous.append((key, defaults.data(forKey: key)))
+                defaults.set(data, forKey: key)
+                guard currentSessionEpoch() == epoch else { return false }
+            }
+            guard defaults.synchronize(), !fullExport || markFullDone(user: user) else {
+                for (key, data) in previous where currentSessionEpoch() == epoch {
+                    defaults.set(data, forKey: key)
+                }
+                return false
+            }
+            return true
+        }
+    }
+
+    /// Called inside a checkpoint after the last required anchor.
+    internal func markFullDone(user: String) -> Bool {
+        let key = "fullDone.\(user)"
+        let previous = defaults.bool(forKey: key)
+        defaults.set(true, forKey: key)
+        guard defaults.synchronize() else {
+            defaults.set(previous, forKey: key)
             return false
         }
-        let key = anchorKey(typeIdentifier: typeIdentifier, userKey: userKey)
-        if let outboxEpoch { return setOutboxProgress(data, forKey: key, epoch: outboxEpoch) }
-        defaults.set(data, forKey: key)
         return true
     }
 
@@ -42,7 +68,7 @@ extension OpenWearablesHealthSDK {
 
     internal func saveAnchor(_ anchor: HKQueryAnchor, for type: HKSampleType) {
         if let data = try? NSKeyedArchiver.archivedData(withRootObject: anchor, requiringSecureCoding: true) {
-            defaults.set(data, forKey: anchorKey(for: type))
+            saveAnchorData(data, typeIdentifier: type.identifier, userKey: userKey())
         }
     }
 

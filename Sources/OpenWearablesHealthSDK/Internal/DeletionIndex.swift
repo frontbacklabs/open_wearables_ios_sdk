@@ -198,11 +198,13 @@ internal final class DeletionIndexStore {
     private let lock = NSLock()
     private var states: [String: DeletionIndexState] = [:]
     private var dirty: Set<String> = []
+    private var unreadable: Set<String> = []
     private var pending: [String: Set<UUID>]?
     // Compute fingerprints alongside pending file I/O. Maintenance can then
     // resume bulk progress without walking every pending UUID on each pass.
     private var pendingKeys: [String: UInt64] = [:]
     private var pendingUnsaved = false
+    private var pendingReadFailed = false
     /// After `clear()` a late callback must not write the files back.
     private var closed = false
 
@@ -231,14 +233,25 @@ internal final class DeletionIndexStore {
             return cached
         }
         var state = DeletionIndexState(targetDay: targetDay)
-        if let data = try? Data(contentsOf: stateURL(typeIdentifier)),
-           let decoded = try? PropertyListDecoder().decode(DeletionIndexState.self, from: data) {
-            state = decoded
+        do {
+            let data = try Data(contentsOf: stateURL(typeIdentifier))
+            state = try PropertyListDecoder().decode(DeletionIndexState.self, from: data)
             if state.targetDay != targetDay {
                 state.retarget(to: targetDay)
                 dirty.insert(typeIdentifier)
             }
+        } catch CocoaError.fileReadNoSuchFile {
+            // First page for this type.
+        } catch where (try? directory.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true {
+            // A file blocking creation of the directory cannot contain an
+            // existing index. Keep new coverage dirty until it can be written.
+        } catch {
+            // A temporarily inaccessible filter is not an uncovered day. Retry
+            // the read and sample insertion on replay of the uncommitted page.
+            unreadable.insert(typeIdentifier)
+            return state
         }
+        unreadable.remove(typeIdentifier)
         states[typeIdentifier] = state
         return state
     }
@@ -246,24 +259,41 @@ internal final class DeletionIndexStore {
     func update(_ typeIdentifier: String, targetDay: Int, _ body: (inout DeletionIndexState) -> Void) {
         lock.lock(); defer { lock.unlock() }
         var state = loadedState(typeIdentifier, targetDay: targetDay)
+        guard !closed, !unreadable.contains(typeIdentifier) else { return }
         body(&state)
         states[typeIdentifier] = state
         dirty.insert(typeIdentifier)
     }
 
-    func flush() {
+    @discardableResult
+    func flush() -> Bool {
         lock.lock(); defer { lock.unlock() }
-        guard !closed else { return }
-        if pendingUnsaved, let value = pending { savePending(value) }
-        guard !dirty.isEmpty else { return }
+        return persist(dirty)
+    }
+
+    /// A cursor is a promise that this user can recover the deletions and
+    /// covered IDs through that page. Serialize snapshots and atomic file
+    /// replacements. Release the store before the caller publishes to defaults.
+    func checkpoint(types: Set<String>) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return unreadable.isDisjoint(with: types) && persist(types.intersection(dirty))
+    }
+
+    /// Caller holds lock. A failed type stays dirty and cannot block another
+    /// type. Pending IDs share a file, so their write gates every checkpoint.
+    private func persist(_ types: Set<String>) -> Bool {
+        guard !closed else { return false }
+        if pendingUnsaved { savePending(loadedPending()) }
+        guard !types.isEmpty else { return !pendingUnsaved }
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let encoder = PropertyListEncoder()
         encoder.outputFormat = .binary
-        for typeIdentifier in dirty {
+        for typeIdentifier in types {
             guard let state = states[typeIdentifier], let data = try? encoder.encode(state),
                   (try? data.write(to: stateURL(typeIdentifier), options: .atomic)) != nil else { continue }
             dirty.remove(typeIdentifier)
         }
+        return !pendingUnsaved && dirty.isDisjoint(with: types)
     }
 
     /// Size of the saved filter files of all types together.
@@ -276,14 +306,23 @@ internal final class DeletionIndexStore {
     // MARK: - Pending deletions
 
     private func loadedPending() -> [String: Set<UUID>] {
-        if let pending = pending { return pending }
-        var loaded: [String: Set<UUID>] = [:]
-        if let data = try? Data(contentsOf: pendingURL),
-           let decoded = try? JSONDecoder().decode([String: [String]].self, from: data) {
+        if let pending, !pendingReadFailed { return pending }
+        // Preserve additions made while file protection blocked the first
+        // read. Never overwrite the earlier on-disk batch with them.
+        var loaded = pending ?? [:]
+        do {
+            let data = try Data(contentsOf: pendingURL)
+            let decoded = try JSONDecoder().decode([String: [String]].self, from: data)
             for (type, ids) in decoded {
-                loaded[type] = Set(ids.compactMap(UUID.init(uuidString:)))
+                loaded[type, default: []].formUnion(ids.compactMap(UUID.init(uuidString:)))
             }
+        } catch CocoaError.fileReadNoSuchFile {
+            // No prior batch.
+        } catch {
+            pendingReadFailed = true
+            return loaded
         }
+        pendingReadFailed = false
         pending = loaded
         pendingKeys = loaded.mapValues(DeletionProgress.key)
         return loaded
@@ -293,6 +332,7 @@ internal final class DeletionIndexStore {
     private func savePending(_ value: [String: Set<UUID>]) -> Bool {
         pending = value
         if closed { pendingUnsaved = false; return true }
+        if pendingReadFailed { pendingUnsaved = true; return false }
         let encoded = value.filter { !$0.value.isEmpty }.mapValues { $0.map(\.uuidString).sorted() }
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         pendingUnsaved = (try? JSONEncoder().encode(encoded).write(to: pendingURL, options: .atomic)) == nil
@@ -344,8 +384,8 @@ internal final class DeletionIndexStore {
     /// Writes deletions held only in memory; false while they still can't be saved.
     func savePendingIfUnsaved() -> Bool {
         lock.lock(); defer { lock.unlock() }
-        guard pendingUnsaved, let value = pending else { return true }
-        return savePending(value)
+        guard pendingUnsaved else { return true }
+        return savePending(loadedPending())
     }
 
     /// Pending deletions held only in memory, lost if the app is killed before a write succeeds.

@@ -91,9 +91,14 @@ helper, or partial coverage is not an equivalent implementation.
    hand off a deferred retry atomically rather than dropping it when sync
    owns the slot. In `handleSuccessfulUpload` and
    [URLSessionDelegate.swift](Sources/OpenWearablesHealthSDK/Internal/URLSessionDelegate.swift),
-   keep the item, payload and single or combined anchor file after a 2xx
-   until all required anchors save. Check the user and session epoch before
-   writing progress. Set `fullDone` only after the final anchor succeeds.
+   use `legacyData` to distinguish missing files from temporary read errors.
+   After a 2xx, `decodedAnchors` must validate the single HKQueryAnchor or
+   every entry of the combined archive before saving any. Retire missing or
+   malformed metadata and payloads without advancing progress. Otherwise
+   accepted batches can loop through token, background and deferred retries.
+   Keep all retry files through transient storage failures, including during
+   preflight. Check user and epoch at publication and set `fullDone` only
+   after all required anchors save.
    Current uploads use the foreground path, but pre-0.14 files can still
    replay. Unconditional cleanup loses the retry on a blocked write.
    Upstream's skip can strand a retry; losing the preflight
@@ -137,12 +142,17 @@ helper, or partial coverage is not an equivalent implementation.
    `isIncremental`. Both paths carry their anchor, including the head
    anchor in `pendingAnchorData` via
    [Session.swift](Sources/OpenWearablesHealthSDK/Internal/Session.swift).
-   If pending deletions cannot be saved, `updateTypeProgress` and
+   Route `updateTypeProgress`, `finalizeSyncState` and
    [Anchors.swift](Sources/OpenWearablesHealthSDK/Internal/Anchors.swift)'s
-   `saveAnchorData` must report the blocked write. Pause the round before
-   advancing completion in memory or on disk. Upstream can mark a type done
+   `saveAnchors` through the user and generation fence in `checkpoint`.
+   [DeletionIndex.swift](Sources/OpenWearablesHealthSDK/Internal/DeletionIndex.swift)'s
+   `DeletionIndexStore.checkpoint` serializes pending deletion and affected
+   filter writes before publishing partial head or crawl cursors, completed
+   anchors or full completion. A failed write retains dirty state and pauses
+   that page. Waiting for maintenance loses covered IDs on cancellation or
+   process death. Upstream can mark a type done
    with a stale or missing anchor and force a full reread on the next sync.
-   Regression in `DeletionIndexTests` and `FullExportResendTests`.
+   Regression in `DeletionIndexTests`, `SyncCheckpointTests` and `FullExportResendTests`.
    Preserve this alongside upstream workout routes and request attribution.
    Reverting to history-only export delays fresh data for days on large
    histories; losing the bounds or budget can fetch out-of-range data or
@@ -182,8 +192,14 @@ helper, or partial coverage is not an equivalent implementation.
    samples don't wait for another trigger. Funnel cancellation and normal
    completion through `finishSync` once. Coalesce observers under `syncLock`
    and reserve the next serial pass before releasing the old generation.
-   Cancellation or session replacement invalidates queued work. The last
-   owner hands off the deferred outbox retry.
+   `requestObserverPass` acquires time for idle debounce and busy follow-ups
+   including initial export. `finishSync` waits asynchronously for acquisition
+   before releasing the previous owner. Run only granted passes. End once on
+   completion, cancellation, session change or expiration, outside the lock.
+   Match expiration by observer or [Background.swift](Sources/OpenWearablesHealthSDK/Internal/Background.swift)
+   task identity to protect newer uploads. Without this ownership a reserved
+   pass can be suspended before its first read. The last owner hands off the
+   deferred outbox retry. Regression in `SyncCheckpointTests`.
    In `Deletions.swift`, yield to observers, cancellation and the deadline.
    `buildDeletionIndex` and `rebuildDays` skip failed reads without recording
    coverage so a persistent error can't starve later types. Above

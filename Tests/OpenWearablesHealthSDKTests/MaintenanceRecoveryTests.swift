@@ -1,4 +1,5 @@
 import HealthKit
+import UIKit
 import XCTest
 @testable import OpenWearablesHealthSDK
 
@@ -12,12 +13,19 @@ final class MaintenanceRecoveryTests: XCTestCase {
     private func isolated(_ body: (SDK, Queries) -> Void) {
         withIsolatedSDK(userId: UUID().uuidString) { sdk, _ in
             let previous = sdk.trackedTypes
+            // The hostless test runner can deny UIKit assertions. These cases
+            // exercise granted time. SyncCheckpointTests covers denial/expiry.
+            let tasks = sdk.observerBackgroundTasks
+            sdk.observerBackgroundTasks = RefreshBackgroundTasks(
+                begin: { _ in UIBackgroundTaskIdentifier(rawValue: 1) }, end: { _ in }
+            )
             let fake = Queries()
             sdk.trackedTypes = [steps, heart]
             sdk.sampleQueryOverride = fake
             sdk.resetAllAnchors()
             StubURLProtocol.install { _ in .status(200) }
             defer {
+                sdk.observerBackgroundTasks = tasks
                 sdk.trackedTypes = [steps, heart]
                 sdk.resetAllAnchors()
                 sdk.trackedTypes = previous

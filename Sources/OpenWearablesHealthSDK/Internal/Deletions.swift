@@ -63,10 +63,14 @@ extension OpenWearablesHealthSDK {
         }
     }
 
-    internal func recordSyncedSamples(type: HKSampleType, samples: [HKSample]) {
+    internal func recordSyncedSamples(type: HKSampleType, samples: [HKSample], generation: Int? = nil) {
         guard OpenWearablesHealthSDK.replacesDaysOnDeletion(type), !samples.isEmpty else { return }
+        let store = deletionStore()
+        if let generation, isSyncCancelled(generation: generation) { return }
+        let target = deletionTargetDay()
+        guard store.state(type.identifier, targetDay: target).frontierDay != nil else { return }
         let today = DeletionDay.number(Date())
-        deletionStore().update(type.identifier, targetDay: deletionTargetDay()) { state in
+        store.update(type.identifier, targetDay: target) { state in
             guard state.frontierDay != nil else { return }
             for sample in samples {
                 state.insert(sample.uuid, day: DeletionDay.number(sample.startDate), today: today)
