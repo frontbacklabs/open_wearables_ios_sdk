@@ -91,7 +91,7 @@ extension OpenWearablesHealthSDK {
             let group = DispatchGroup()
             group.enter()
             
-            self?.collectAllData(fullExport: false, isBackground: true, trigger: .appRefresh) {
+            self?.collectAllData(fullExport: false, isBackground: true, trigger: .appRefresh, background: task) {
                 group.leave()
             }
             
@@ -101,9 +101,9 @@ extension OpenWearablesHealthSDK {
             }
         }
 
-        task.expirationHandler = {
+        task.expirationHandler = { [weak task] in
             self.logMessage("BGAppRefresh task expired - cancelling in-flight uploads")
-            self.cancelInFlightSyncUploads(reason: "backgroundExpiration")
+            if let task { self.expireBackgroundSync(task) }
             op.cancel()
         }
         op.completionBlock = { task.setTaskCompleted(success: !op.isCancelled) }
@@ -120,7 +120,7 @@ extension OpenWearablesHealthSDK {
             group.enter()
             
             self?.retryOutboxIfPossible()
-            self?.collectAllData(fullExport: false, isBackground: true, trigger: .processing) {
+            self?.collectAllData(fullExport: false, isBackground: true, trigger: .processing, background: task) {
                 group.leave()
             }
             
@@ -130,9 +130,9 @@ extension OpenWearablesHealthSDK {
             }
         }
 
-        task.expirationHandler = {
+        task.expirationHandler = { [weak task] in
             self.logMessage("BGProcessing task expired - cancelling in-flight uploads")
-            self.cancelInFlightSyncUploads(reason: "backgroundExpiration")
+            if let task { self.expireBackgroundSync(task) }
             op.cancel()
         }
         op.completionBlock = { task.setTaskCompleted(success: !op.isCancelled) }

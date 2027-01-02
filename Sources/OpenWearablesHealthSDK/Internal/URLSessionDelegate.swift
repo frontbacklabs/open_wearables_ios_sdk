@@ -41,17 +41,9 @@ extension OpenWearablesHealthSDK {
         let status = statusCode ?? 0
 
         if (200...299).contains(status) {
-            if !itemPath.isEmpty,
-               let itemData = try? Data(contentsOf: URL(fileURLWithPath: itemPath)),
-               let item = try? JSONDecoder().decode(OutboxItem.self, from: itemData) {
-                // Saves anchors (combined & per-type), marks fullDone when applicable,
-                // and removes the item + anchor files.
-                handleSuccessfulUpload(
-                    itemPath: itemPath,
-                    anchorPath: anchorPath.isEmpty ? nil : anchorPath,
-                    wasFullExport: item.wasFullExport ?? false
-                )
-            }
+            guard itemPath.isEmpty || handleSuccessfulUpload(
+                itemPath: itemPath, anchorPath: anchorPath, epoch: enqueuedEpoch
+            ) else { return }
             if !payloadPath.isEmpty { try? FileManager.default.removeItem(atPath: payloadPath) }
             return
         }

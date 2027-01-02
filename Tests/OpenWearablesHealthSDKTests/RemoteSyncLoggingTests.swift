@@ -6,7 +6,8 @@ import XCTest
 final class RemoteSyncLoggingTests: XCTestCase {
 
     func testRemoteSyncLoggingDefaultsOffAndSendsNoRequests() {
-        withIsolatedSDK { sdk, _ in
+        let expiredToken = TestJWT.expiring(at: Date().addingTimeInterval(-30))
+        withIsolatedSDK(accessToken: expiredToken) { sdk, _ in
             XCTAssertFalse(sdk.remoteSyncLoggingEnabled)
             StubURLProtocol.install { _ in .status(202) }
 
@@ -16,10 +17,13 @@ final class RemoteSyncLoggingTests: XCTestCase {
             }
             sdk.sendTypeEndLog(type: "HKQuantityTypeIdentifierStepCount", success: true, recordCount: 10, durationMs: 25)
 
-            XCTAssertTrue(waitUntil { startCompleted })
+            var deletionsCompleted = false
+            sdk.sendDeletionsNotFoundLog(["HKQuantityTypeIdentifierStepCount": 2]) { deletionsCompleted = true }
+
+            XCTAssertTrue(waitUntil { startCompleted && deletionsCompleted })
             XCTAssertFalse(
-                waitUntil(timeout: 0.3) { !StubURLProtocol.requests(matching: "/logs").isEmpty },
-                "no remote logs request should be started while the setting is off"
+                waitUntil(timeout: 0.3) { !StubURLProtocol.requests.isEmpty },
+                "disabled diagnostics must skip both credential refresh and upload"
             )
         }
     }

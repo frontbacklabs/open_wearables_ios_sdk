@@ -32,10 +32,15 @@ final class SignOutDisconnectTests: XCTestCase {
     func testSignOutClearsTheSessionLocally() {
         withIsolatedSDK { sdk, _ in
             StubURLProtocol.install { _ in .status(204) }
+            let store = sdk.deletionStore()
+            XCTAssertTrue(store.addPending("steps", ids: [UUID()]))
+            XCTAssertTrue(FileManager.default.fileExists(atPath: store.directory.path))
 
             sdk.signOut()
 
             XCTAssertFalse(sdk.isSessionValid)
+            store.addPending("steps", ids: [UUID()])
+            XCTAssertFalse(FileManager.default.fileExists(atPath: store.directory.path))
         }
     }
 

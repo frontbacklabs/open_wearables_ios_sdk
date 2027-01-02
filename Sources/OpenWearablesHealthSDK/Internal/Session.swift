@@ -56,18 +56,20 @@ extension OpenWearablesHealthSDK {
     
     // MARK: - Save/Load Sync State
     
-    internal func saveSyncState(_ state: SyncState) {
+    @discardableResult
+    private func saveSyncState(_ state: SyncState) -> Bool {
         ensureSyncStateDir()
-        if let data = try? JSONEncoder().encode(state) {
-            try? data.write(to: syncStateFilePath(), options: .atomic)
-        }
+        guard let data = try? JSONEncoder().encode(state) else { return false }
+        return (try? data.write(to: syncStateFilePath(), options: .atomic)) != nil
     }
     
+    private func readSyncState() -> SyncState? {
+        guard let data = try? Data(contentsOf: syncStateFilePath()) else { return nil }
+        return try? JSONDecoder().decode(SyncState.self, from: data)
+    }
+
     internal func loadSyncState() -> SyncState? {
-        guard let data = try? Data(contentsOf: syncStateFilePath()),
-              let state = try? JSONDecoder().decode(SyncState.self, from: data) else {
-            return nil
-        }
+        guard let state = readSyncState() else { return nil }
         
         guard state.userKey == userKey() else {
             logMessage("Sync state for different user, clearing")
@@ -78,8 +80,29 @@ extension OpenWearablesHealthSDK {
         return state
     }
     
-    internal func updateTypeProgress(typeIdentifier: String, sentInChunk: Int, isComplete: Bool, anchorData: Data?, olderThan: Date? = nil) {
-        guard var state = loadSyncState() else { return }
+    /// A blocked anchor must leave both the completion flag and the resume cursors at the last safe page.
+    @discardableResult
+    internal func updateTypeProgress(typeIdentifier: String, sentInChunk: Int, isComplete: Bool,
+                                     anchorData: Data?, olderThan: Date? = nil, generation: Int? = nil) -> Bool {
+        let epoch = currentSessionEpoch()
+        let user = userKey()
+        // Even an olderThan-only page can contain newly indexed samples.
+        let saved = checkpoint(user: user, types: [typeIdentifier], epoch: epoch, generation: generation) {
+            guard let state = readSyncState(), state.userKey == user else { return false }
+            return publishProgress(state, epoch: epoch, typeIdentifier: typeIdentifier, sentInChunk: sentInChunk,
+                                   isComplete: isComplete, anchorData: anchorData, olderThan: olderThan)
+        }
+        if !saved { logDiagnostic("\(shortTypeName(typeIdentifier)): checkpoint blocked, keeping previous progress") }
+        return saved
+    }
+
+    private func publishProgress(_ previous: SyncState, epoch: Int, typeIdentifier: String, sentInChunk: Int,
+                                 isComplete: Bool, anchorData: Data?, olderThan: Date?) -> Bool {
+        var state = previous
+        // A previous page's pending anchor cannot stand in for a newly drained head.
+        if isComplete && state.fullExport && !state.completedTypes.contains(typeIdentifier) && anchorData == nil {
+            return false
+        }
         
         var progress = state.typeProgress[typeIdentifier] ?? TypeSyncProgress(
             typeIdentifier: typeIdentifier,
@@ -89,11 +112,15 @@ extension OpenWearablesHealthSDK {
             pendingOlderThan: nil
         )
         
+        if isComplete {
+            state.completedTypes.insert(typeIdentifier)
+        } else if !state.fullExport {
+            state.completedTypes.remove(typeIdentifier)
+        }
+
         progress.sentCount += sentInChunk
         progress.isComplete = isComplete
-        if let anchorData = anchorData {
-            progress.pendingAnchorData = anchorData
-        }
+        progress.pendingAnchorData = anchorData ?? progress.pendingAnchorData
         if let olderThan = olderThan {
             progress.pendingOlderThan = olderThan
         }
@@ -101,20 +128,26 @@ extension OpenWearablesHealthSDK {
         state.typeProgress[typeIdentifier] = progress
         state.totalSentCount += sentInChunk
         
-        if isComplete {
-            state.completedTypes.insert(typeIdentifier)
-            if let anchorData = progress.pendingAnchorData {
-                saveAnchorData(anchorData, typeIdentifier: typeIdentifier, userKey: state.userKey)
-            }
+        guard isComplete, let anchor = progress.pendingAnchorData else { return saveSyncState(state) }
+        let key = anchorKey(typeIdentifier: typeIdentifier, userKey: state.userKey)
+        let old = defaults.data(forKey: key)
+        defaults.set(anchor, forKey: key)
+        guard currentSessionEpoch() == epoch else { return false }
+        guard defaults.synchronize(), saveSyncState(state) else {
+            defaults.set(old, forKey: key)
+            return false
         }
-        
-        saveSyncState(state)
+        return true
     }
     
     internal func updateCurrentTypeIndex(_ index: Int) {
-        guard var state = loadSyncState() else { return }
-        state.currentTypeIndex = index
-        saveSyncState(state)
+        let epoch = currentSessionEpoch()
+        let user = userKey()
+        _ = checkpoint(user: user, types: [], epoch: epoch) {
+            guard var state = readSyncState(), state.userKey == user else { return false }
+            state.currentTypeIndex = index
+            return saveSyncState(state)
+        }
     }
     
     public func clearSyncSession() {
@@ -128,17 +161,29 @@ extension OpenWearablesHealthSDK {
     /// Session id and type the backend uses to group batches and log events into one
     /// `SyncRun`. Generates and persists an id if the on-disk state predates the field.
     internal func currentSyncAttribution() -> (sessionId: String, syncType: String)? {
-        guard var state = loadSyncState() else { return nil }
+        let epoch = currentSessionEpoch()
+        guard let state = loadSyncState() else { return nil }
         if let sessionId = state.sessionId, !sessionId.isEmpty {
             return (sessionId, state.syncType)
         }
-        let sessionId = UUID().uuidString
-        state.sessionId = sessionId
-        saveSyncState(state)
+        // A concurrent progress write may have advanced this legacy state
+        // after we checked for an ID. Only modify the latest snapshot.
+        var sessionId = UUID().uuidString
+        guard checkpoint(user: state.userKey, types: [], epoch: epoch, publish: {
+            guard var current = readSyncState(), current.userKey == state.userKey,
+                  current.createdAt == state.createdAt else { return false }
+            if let existing = current.sessionId, !existing.isEmpty {
+                sessionId = existing
+                return true
+            }
+            current.sessionId = sessionId
+            return saveSyncState(current)
+        }) else { return nil }
         return (sessionId, state.syncType)
     }
     
-    internal func startNewSyncState(fullExport: Bool, types: [HKSampleType]) -> SyncState {
+    internal func startNewSyncState(fullExport: Bool, types: [HKSampleType], generation: Int? = nil) -> SyncState {
+        let epoch = currentSessionEpoch()
         let state = SyncState(
             userKey: userKey(),
             fullExport: fullExport,
@@ -150,25 +195,32 @@ extension OpenWearablesHealthSDK {
             sessionId: UUID().uuidString
         )
         
-        saveSyncState(state)
+        _ = checkpoint(user: state.userKey, types: [], epoch: epoch, generation: generation) {
+            saveSyncState(state)
+        }
         return state
     }
     
     // MARK: - Finalize Sync (mark complete)
     
-    internal func finalizeSyncState() {
-        guard let state = loadSyncState() else { return }
-        
-        if state.fullExport {
-            let fullDoneKey = "fullDone.\(state.userKey)"
-            defaults.set(true, forKey: fullDoneKey)
-            defaults.synchronize()
-            logMessage("Marked full export complete")
+    @discardableResult
+    internal func finalizeSyncState(generation: Int? = nil) -> Bool {
+        let epoch = currentSessionEpoch()
+        guard let state = loadSyncState() else { return false }
+        let finished = checkpoint(user: state.userKey, types: state.completedTypes, epoch: epoch, generation: generation) {
+            guard let current = readSyncState(), current.sessionId == state.sessionId,
+                  current.userKey == state.userKey, current.completedTypes == state.completedTypes else { return false }
+            if state.fullExport {
+                guard markFullDone(user: state.userKey), currentSessionEpoch() == epoch else { return false }
+            }
+            try? FileManager.default.removeItem(at: syncStateFilePath())
+            try? FileManager.default.removeItem(at: anchorsFilePath())
+            return true
         }
-        
+        guard finished else { return false }
+        if state.fullExport { logMessage("Marked full export complete") }
         logMessage("Sync complete: \(state.totalSentCount) samples across \(state.completedTypes.count) types")
-        
-        clearSyncSession()
+        return true
     }
     
     // MARK: - Check for Resumable Session
